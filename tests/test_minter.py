@@ -2418,7 +2418,153 @@ def test_speed_priority_routing():
     asyncio.run(run_ui_test())
 
 
+def test_eligibility_retry_no_false_cache_and_refresh():
+    """Verify 429/timeout retries in SIWE & DropEligibilityQuery, never caching transient errors as Not on Allowlist, and /mint + Refresh button clearing cache."""
+    from bot import TelegramBot
+    from minter.client import CollectionInfo, DropStage, OpenSeaClient
+    from minter.wallet import WalletAccount, WalletManager
+
+    async def run_test():
+        os_client = OpenSeaClient()
+        w1 = WalletAccount("0x" + "1" * 64, label="W1")
+        stage = DropStage(
+            uuid="s-al", label="Allowlist", stage_type="SIGNED_PRESALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=int(time.time()) + 60, end_timestamp=int(time.time()) + 600,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+        coll = CollectionInfo(
+            name="EligDrop", slug="elig-drop", contract_address="0x" + "5" * 40,
+            image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=0, max_supply=100, stages=[stage],
+        )
+
+        # 1. SIWE nonce 429 retries cleanly and succeeds on retry
+        siwe_calls = {"nonce": 0, "verify": 0}
+        mock_http = AsyncMock()
+        mock_http.is_closed = False
+
+        class FakeCookie:
+            def __init__(self, n, v):
+                self.name = n
+                self.value = v
+
+        mock_http.cookies = MagicMock()
+        mock_http.cookies.jar = [FakeCookie("access_token", "tok123")]
+
+        async def mock_post(url, json=None, headers=None):
+            resp = MagicMock()
+            resp.headers = {"retry-after": "0.05"}
+            resp.raise_for_status = lambda: None
+            if "siwe/nonce" in url:
+                siwe_calls["nonce"] += 1
+                if siwe_calls["nonce"] == 1:
+                    resp.status_code = 429
+                    return resp
+                resp.status_code = 200
+                resp.json = lambda: {"nonce": "n-123"}
+                return resp
+            if "siwe/verify" in url:
+                siwe_calls["verify"] += 1
+                resp.status_code = 200
+                return resp
+            # DropEligibilityQuery:
+            # Calls 1-3 fail with 429 (all retries exhausted) -> must NOT cache as Not on Allowlist!
+            # Call 4 returns 200 Eligible!
+            elig_calls["n"] += 1
+            if elig_calls["n"] <= 3:
+                resp.status_code = 429
+                return resp
+            resp.status_code = 200
+            resp.json = lambda: {
+                "data": {
+                    "dropBySlug": {
+                        "accountStageEligibility": {
+                            "wallets": [{
+                                "address": w1.address.lower(),
+                                "stages": [{"dropStageUuid": stage.uuid, "isEligible": True, "maxTotalMintableByWallet": 1}],
+                            }]
+                        },
+                        "stages": [],
+                    }
+                }
+            }
+            return resp
+
+        elig_calls = {"n": 0}
+        mock_http.post = mock_post
+        os_client.get_wallet_client = AsyncMock(return_value=mock_http)
+
+        # First call exhausts 3 attempts on 429 -> reports Check Failed (NOT "Not on Allowlist") and leaves cache empty!
+        res_fail = await os_client.check_wallet_eligibility_all_stages(coll, w1)
+        assert siwe_calls["nonce"] == 2 and siwe_calls["verify"] == 1
+        assert elig_calls["n"] == 3
+        assert res_fail[stage.uuid].is_eligible is False
+        assert "Check Failed" in res_fail[stage.uuid].reason
+        assert (coll.slug, w1.address.lower()) not in os_client._wallet_stage_elig_cache
+
+        # Next call WITHOUT force_refresh still queries live and gets True!
+        res_ok = await os_client.check_wallet_eligibility_all_stages(coll, w1)
+        assert elig_calls["n"] == 4
+        assert res_ok[stage.uuid].is_eligible is True
+        assert (coll.slug, w1.address.lower()) in os_client._wallet_stage_elig_cache
+
+        # 2. Verify TelegramBot /mint clears stale cache and Refresh Eligibility button recovers cleanly
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bcfg = AppConfig()
+            bcfg.telegram_bot_token = "fake:tok"
+            wm = WalletManager(str(tmp / "wallets.json"))
+            w_bot = wm.add_wallet("0x" + "2" * 64, label="BW1")
+            bot = TelegramBot(bcfg, wm)
+            bot.send_message = AsyncMock(return_value=10)
+            edited_cards: list[tuple[str, dict]] = []
+
+            async def cap_edit(cid, mid, text, reply_markup=None):
+                edited_cards.append((text, reply_markup or {}))
+
+            bot.edit_message = cap_edit
+            bot.answer_callback = AsyncMock()
+            bot.opensea.fetch_collection = AsyncMock(return_value=coll)
+            bot.chain.call = AsyncMock(return_value="0x0")
+
+            # Simulate Allowlist phase 1 failing transiently on initial /mint, then succeeding on Refresh tap
+            phase = {"step": 1}
+
+            async def fake_elig_check(c, w, force_refresh=False, chain_client=None):
+                from minter.client import WalletEligibility
+                if phase["step"] == 1:
+                    return {stage.uuid: WalletEligibility(False, reason="Check Failed (429 Rate Limit)")}
+                el = {stage.uuid: WalletEligibility(True, max_mintable=1, reason="Eligible (1 Left)")}
+                bot.opensea._wallet_stage_elig_cache[(c.slug, w.address.lower())] = el
+                return el
+
+            bot.opensea.check_wallet_eligibility_all_stages = fake_elig_check
+
+            await bot.handle_mint_command(123, "https://opensea.io/collection/elig-drop")
+            assert edited_cards
+            txt1, kb1 = edited_cards[-1]
+            assert "Check Failed" in txt1, f"Unexpected card text: {txt1!r}"
+            assert any(
+                btn.get("callback_data") == "refresh_eligibility"
+                for row in kb1.get("inline_keyboard", [])
+                for btn in row
+            ), f"Missing Refresh Eligibility button in {kb1}"
+
+            # Now OpenSea succeeds -> user taps Refresh Eligibility
+            phase["step"] = 2
+            await bot.handle_callback({
+                "id": "cb_ref",
+                "data": "refresh_eligibility",
+                "message": {"chat": {"id": 123}, "message_id": 10},
+            })
+            txt2, _ = edited_cards[-1]
+            assert "Eligible" in txt2 and "Check Failed" not in txt2
+            assert len(bot._card_sessions[10]["selected_wallets"]) == 1
+
+    asyncio.run(run_test())
+
+
 if __name__ == "__main__":
+    test_eligibility_retry_no_false_cache_and_refresh()
     test_speed_priority_routing()
     test_proxy_parsing_and_extra_chain_rpcs()
     test_multi_proxy_routing_and_403_fallback()

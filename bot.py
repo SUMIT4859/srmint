@@ -197,6 +197,8 @@ class TelegramBot:
 
         try:
             coll = await self.opensea.fetch_collection(locator, chain_client=self.chain)
+            if hasattr(self.opensea, "clear_eligibility_cache"):
+                self.opensea.clear_eligibility_cache(coll.slug)
             initial_stage = coll.stages[0] if coll.stages else None
             card_state = {
                 "message_id": msg_id,
@@ -216,7 +218,7 @@ class TelegramBot:
             self._card_sessions[msg_id] = card_state
             self._active_sessions[chat_id] = card_state
 
-            await self.render_mint_card(chat_id, msg_id)
+            await self.render_mint_card(chat_id, msg_id, force_refresh_eligibility=True)
         except Exception as e:
             await self.edit_message(
                 chat_id,
@@ -266,28 +268,44 @@ class TelegramBot:
 
         eligibility_cache = session.setdefault("eligibility_cache", {})
 
-        # Concurrently pre-fetch eligibility for all uncached wallets in parallel (populates all stages!)
+        # Pre-fetch eligibility for uncached/failed wallets with clean per-IP concurrency pacing
         if not stage.is_public:
             if isinstance(self.opensea, OpenSeaClient) and all_configured_wallets:
                 self.opensea.assign_wallet_proxies(all_configured_wallets)
-            uncached = [w for w in all_configured_wallets if (stage.uuid, w.address) not in eligibility_cache or force_refresh_eligibility]
+            uncached = [
+                w for w in all_configured_wallets
+                if force_refresh_eligibility
+                or (stage.uuid, w.address) not in eligibility_cache
+                or str(getattr(eligibility_cache.get((stage.uuid, w.address)), "reason", "")).startswith("Check Failed")
+            ]
             if uncached:
+                ip_sems: dict[str | None, asyncio.Semaphore] = {}
+
                 async def fetch_one(w: WalletAccount):
-                    try:
-                        all_stage_map = await self.opensea.check_wallet_eligibility_all_stages(
-                            coll, w, force_refresh=force_refresh_eligibility, chain_client=self.chain
-                        )
-                        for s_uuid, el in all_stage_map.items():
-                            eligibility_cache[(s_uuid, w.address)] = el
-                        # Also sync any cross-populated wallets from OpenSea's response into session eligibility_cache!
-                        for (c_slug, w_addr), st_map in self.opensea._wallet_stage_elig_cache.items():
-                            if c_slug == coll.slug:
-                                for s_uuid, el in st_map.items():
-                                    for act_w in all_configured_wallets:
-                                        if act_w.address.lower() == w_addr:
-                                            eligibility_cache[(s_uuid, act_w.address)] = el
-                    except Exception:
-                        eligibility_cache[(stage.uuid, w.address)] = WalletEligibility(False, reason="Check Failed")
+                    slot = (
+                        self.opensea.get_wallet_proxy(w.address)
+                        if hasattr(self.opensea, "get_wallet_proxy")
+                        else None
+                    )
+                    sem = ip_sems.setdefault(slot, asyncio.Semaphore(1))
+                    async with sem:
+                        try:
+                            all_stage_map = await self.opensea.check_wallet_eligibility_all_stages(
+                                coll, w, force_refresh=force_refresh_eligibility, chain_client=self.chain
+                            )
+                            for s_uuid, el in all_stage_map.items():
+                                eligibility_cache[(s_uuid, w.address)] = el
+                            # Sync cross-populated wallets from OpenSea's response without failing on mocked dicts
+                            raw_stage_cache = getattr(self.opensea, "_wallet_stage_elig_cache", None)
+                            if isinstance(raw_stage_cache, dict):
+                                for (c_slug, w_addr), st_map in raw_stage_cache.items():
+                                    if c_slug == coll.slug:
+                                        for s_uuid, el in st_map.items():
+                                            for act_w in all_configured_wallets:
+                                                if act_w.address.lower() == w_addr:
+                                                    eligibility_cache[(s_uuid, act_w.address)] = el
+                        except Exception:
+                            eligibility_cache[(stage.uuid, w.address)] = WalletEligibility(False, reason="Check Failed (Tap Refresh)")
 
                 await asyncio.gather(*(fetch_one(w) for w in uncached))
 
@@ -322,7 +340,8 @@ class TelegramBot:
                 badge = f"🟢 Public | {price_str}{alloc_note}"
             else:
                 cache_key = (stage.uuid, w.address)
-                elig: WalletEligibility = eligibility_cache.get(cache_key) or WalletEligibility(False, reason="Not on Allowlist")
+                cached_elig = eligibility_cache.get(cache_key)
+                elig: WalletEligibility = cached_elig if cached_elig is not None else WalletEligibility(False, reason="Not on Allowlist")
                 if elig.is_eligible:
                     price_str = elig.format_price(eth_usd_rate)
                     alloc_note = f" (Max: {elig.max_mintable})" if elig.max_mintable > 1 else ""
@@ -404,6 +423,9 @@ class TelegramBot:
                 {"text": "✨ Select All Wallets", "callback_data": "wallet_select_all"},
                 {"text": "🔘 Clear Selection", "callback_data": "wallet_deselect_all"},
             ])
+
+        if not stage.is_public:
+            buttons.append([{"text": "🔄 Refresh Eligibility", "callback_data": "refresh_eligibility"}])
 
         if custom_gas_usd > 0:
             gas_btn_text = f"🔥 Gas: WAR (${custom_gas_usd:.2f})"
@@ -1100,6 +1122,15 @@ class TelegramBot:
 
     # ------------------ Callback Query Dispatcher ------------------
 
+    async def _refresh_card_eligibility(self, chat_id: int, msg_id: int, session: dict[str, Any]) -> None:
+        """Clear stale per-collection/per-card eligibility cache and force a fresh check."""
+        coll: CollectionInfo = session["collection"]
+        session.pop("eligibility_cache", None)
+        session.pop("auto_filtered_stage", None)
+        if hasattr(self.opensea, "clear_eligibility_cache"):
+            self.opensea.clear_eligibility_cache(coll.slug)
+        await self.render_mint_card(chat_id, msg_id, force_refresh_eligibility=True)
+
     async def handle_callback(self, callback: dict[str, Any]) -> None:
         cb_id = callback.get("id", "")
         data = callback.get("data", "")
@@ -1134,10 +1165,10 @@ class TelegramBot:
                     session["expected_price_wei"] = new_stage.price_wei
                     session["expected_price_unit"] = new_stage.price_unit
                     session["expected_price_symbol"] = new_stage.price_symbol
-                    session.pop("eligibility_cache", None)
-                    session.pop("auto_filtered_stage", None)
-                    self.opensea.clear_eligibility_cache(coll.slug)
-                    await self.render_mint_card(chat_id, msg_id, force_refresh_eligibility=True)
+                    await self._refresh_card_eligibility(chat_id, msg_id, session)
+        elif data == "refresh_eligibility":
+            if session:
+                await self._refresh_card_eligibility(chat_id, msg_id, session)
         elif data == "qty_inc":
             if session:
                 session["quantity"] = min(session["quantity"] + 1, 50)
@@ -1187,7 +1218,7 @@ class TelegramBot:
                         if stage and not stage.is_public:
                             cache_key = (stage.uuid, target_w.address)
                             el = session.get("eligibility_cache", {}).get(cache_key)
-                            if el and (not el.is_eligible or el.max_mintable == 0):
+                            if el is not None and (not el.is_eligible or el.max_mintable == 0):
                                 await self.answer_callback(cb_id, text=f"⚠️ {target_w.label}: {el.reason or 'No remaining allocation'}", show_alert=True)
                                 return
                         session["selected_wallets"].append(target_w)

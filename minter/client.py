@@ -927,13 +927,28 @@ class OpenSeaClient:
             disabled_reason=drop_data.get("disabledReason"),
         )
 
+    @staticmethod
+    def _get_retry_delay(resp: httpx.Response | None, attempt: int, base: float = 0.30, max_delay: float = 1.8) -> float:
+        """Compute bounded retry delay from Retry-After header (if real headers exist) or exponential backoff."""
+        if resp is not None:
+            hdrs = getattr(resp, "headers", None)
+            if isinstance(hdrs, (dict, httpx.Headers)):
+                ra = hdrs.get("retry-after")
+                if ra is not None:
+                    try:
+                        return min(max_delay, max(0.20, float(ra)))
+                    except (TypeError, ValueError):
+                        pass
+        return min(max_delay, base * (1.6 ** attempt) + random.uniform(0.02, 0.08))
+
     async def authenticate_wallet(self, wallet: WalletAccount, chain_id: int, slug: str) -> None:
-        """Authenticate wallet using SIWE on OpenSea with its isolated client (auto-fallback on proxy error)."""
+        """Authenticate wallet using SIWE on OpenSea with retry + automatic Direct IP fallback."""
         addr_lower = wallet.address.lower()
         if addr_lower in self._authenticated_wallets and addr_lower in self._wallet_tokens:
             return
 
-        for _auth_try in range(2):
+        max_auth_tries = 3
+        for auth_try in range(max_auth_tries):
             client = await self.get_wallet_client(wallet.address)
             assigned_proxy = self._wallet_proxy_map.get(addr_lower)
             headers = {
@@ -950,6 +965,11 @@ class OpenSeaClient:
                 if nonce_resp.status_code == 403 and assigned_proxy:
                     await self._fallback_wallet_to_direct(wallet.address, assigned_proxy)
                     continue
+                if nonce_resp.status_code in (429, 500, 502, 503, 504):
+                    if auth_try < max_auth_tries - 1:
+                        await asyncio.sleep(self._get_retry_delay(nonce_resp, auth_try))
+                        continue
+                    nonce_resp.raise_for_status()
                 nonce_resp.raise_for_status()
                 nonce_data = nonce_resp.json()
                 nonce = nonce_data.get("nonce") if isinstance(nonce_data, dict) else str(nonce_data)
@@ -987,6 +1007,11 @@ class OpenSeaClient:
                 if verify_resp.status_code == 403 and assigned_proxy:
                     await self._fallback_wallet_to_direct(wallet.address, assigned_proxy)
                     continue
+                if verify_resp.status_code in (429, 500, 502, 503, 504):
+                    if auth_try < max_auth_tries - 1:
+                        await asyncio.sleep(self._get_retry_delay(verify_resp, auth_try))
+                        continue
+                    return
                 if verify_resp.status_code == 200:
                     self._authenticated_wallets.add(addr_lower)
                     for cookie in client.cookies.jar:
@@ -997,6 +1022,14 @@ class OpenSeaClient:
             except (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout):
                 if assigned_proxy:
                     await self._fallback_wallet_to_direct(wallet.address, assigned_proxy)
+                    continue
+                if auth_try < max_auth_tries - 1:
+                    await asyncio.sleep(self._get_retry_delay(None, auth_try))
+                    continue
+                raise
+            except (httpx.TimeoutException, httpx.NetworkError):
+                if auth_try < max_auth_tries - 1:
+                    await asyncio.sleep(self._get_retry_delay(None, auth_try))
                     continue
                 raise
 
@@ -1491,23 +1524,101 @@ class OpenSeaClient:
                 headers=hdrs,
             )
 
-        # Query DropEligibilityQuery (with single automatic direct fallback if proxy fails/403)
-        try:
+        # Query DropEligibilityQuery with transient retry & Direct IP fallback; NEVER cache failed checks as "Not on Allowlist"
+        query_succeeded = False
+        last_err_reason = "Check Failed (Tap Refresh)"
+        max_elig_attempts = 3
+
+        for elig_attempt in range(max_elig_attempts):
+            assigned_proxy = self._wallet_proxy_map.get(wallet.address.lower())
             try:
                 resp = await _post_elig()
-            except (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout):
-                if not assigned_proxy:
-                    raise
-                await self._fallback_wallet_to_direct(wallet.address, assigned_proxy)
-                await self.authenticate_wallet(wallet, collection.chain_id, collection.slug)
-                resp = await _post_elig()
+            except (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout) as px_ex:
+                last_err_reason = f"Check Failed ({type(px_ex).__name__})"
+                if assigned_proxy:
+                    await self._fallback_wallet_to_direct(wallet.address, assigned_proxy)
+                    await self.authenticate_wallet(wallet, collection.chain_id, collection.slug)
+                    continue
+                if elig_attempt < max_elig_attempts - 1:
+                    await asyncio.sleep(self._get_retry_delay(None, elig_attempt))
+                    continue
+                break
+            except Exception as ex:
+                last_err_reason = f"Check Failed ({type(ex).__name__})"
+                if elig_attempt < max_elig_attempts - 1:
+                    await asyncio.sleep(self._get_retry_delay(None, elig_attempt))
+                    continue
+                break
 
             if resp.status_code == 403 and assigned_proxy:
+                last_err_reason = "Check Failed (HTTP 403)"
                 await self._fallback_wallet_to_direct(wallet.address, assigned_proxy)
                 await self.authenticate_wallet(wallet, collection.chain_id, collection.slug)
-                resp = await _post_elig()
-            if resp.status_code == 200:
-                d = resp.json().get("data", {}).get("dropBySlug", {})
+                continue
+
+            if resp.status_code == 401:
+                last_err_reason = "Check Failed (Auth Refresh)"
+                addr_l = wallet.address.lower()
+                self._authenticated_wallets.discard(addr_l)
+                self._wallet_tokens.pop(addr_l, None)
+                try:
+                    await self.authenticate_wallet(wallet, collection.chain_id, collection.slug)
+                except Exception:
+                    pass
+                if elig_attempt < max_elig_attempts - 1:
+                    continue
+                break
+
+            if resp.status_code in (429, 500, 502, 503, 504):
+                last_err_reason = "Check Failed (429 Rate Limit)" if resp.status_code == 429 else f"Check Failed (HTTP {resp.status_code})"
+                if elig_attempt < max_elig_attempts - 1:
+                    await asyncio.sleep(self._get_retry_delay(resp, elig_attempt))
+                    continue
+                break
+
+            if resp.status_code != 200:
+                last_err_reason = f"Check Failed (HTTP {resp.status_code})"
+                if elig_attempt < max_elig_attempts - 1:
+                    await asyncio.sleep(self._get_retry_delay(resp, elig_attempt))
+                    continue
+                break
+
+            try:
+                resp_json = resp.json() or {}
+            except Exception as j_ex:
+                last_err_reason = f"Check Failed ({type(j_ex).__name__})"
+                if elig_attempt < max_elig_attempts - 1:
+                    await asyncio.sleep(self._get_retry_delay(resp, elig_attempt))
+                    continue
+                break
+
+            errors = resp_json.get("errors") or []
+            d = (resp_json.get("data") or {}).get("dropBySlug")
+            if errors:
+                err_text = ", ".join(str(e.get("message", "")) for e in errors if isinstance(e, dict))
+                err_low = err_text.lower()
+                if any(k in err_low for k in ("too many requests", "rate limit", "throttled")):
+                    last_err_reason = "Check Failed (Rate Limit)"
+                    if elig_attempt < max_elig_attempts - 1:
+                        await asyncio.sleep(self._get_retry_delay(resp, elig_attempt))
+                        continue
+                    break
+                if not isinstance(d, dict):
+                    last_err_reason = "Check Failed (OpenSea Error)"
+                    if elig_attempt < max_elig_attempts - 1:
+                        await asyncio.sleep(self._get_retry_delay(resp, elig_attempt))
+                        continue
+                    break
+
+            if not isinstance(d, dict):
+                last_err_reason = "Check Failed (Empty Response)"
+                if elig_attempt < max_elig_attempts - 1:
+                    await asyncio.sleep(self._get_retry_delay(resp, elig_attempt))
+                    continue
+                break
+
+            try:
+                query_succeeded = True
                 account_elig = d.get("accountStageEligibility") or {}
                 wallets_list = account_elig.get("wallets") or []
                 stages_list = d.get("stages") or []
@@ -1685,21 +1796,36 @@ class OpenSeaClient:
                                 reason=f"Eligible ({rem} Left)",
                                 max_mintable=rem,
                             )
-        except Exception:
-            pass
+                break
+            except Exception as ex:
+                query_succeeded = False
+                last_err_reason = f"Check Failed ({type(ex).__name__})"
+                break
 
-        # Fill any remaining stages as not eligible
-        for st in collection.stages:
-            if st.uuid not in results:
-                results[st.uuid] = WalletEligibility(
-                    is_eligible=False,
-                    price_wei=0,
-                    price_unit=0.0,
-                    price_symbol="ETH",
-                    reason="Not on Allowlist",
-                )
+        if query_succeeded:
+            # Fill any remaining stages cleanly as not eligible and cache result
+            for st in collection.stages:
+                if st.uuid not in results:
+                    results[st.uuid] = WalletEligibility(
+                        is_eligible=False,
+                        price_wei=0,
+                        price_unit=0.0,
+                        price_symbol="ETH",
+                        reason="Not on Allowlist",
+                    )
+            self._wallet_stage_elig_cache[cache_key] = results
+        else:
+            # Do NOT cache temporary rate-limit/network failures or mislabel them "Not on Allowlist"
+            for st in collection.stages:
+                if st.uuid not in results:
+                    results[st.uuid] = WalletEligibility(
+                        is_eligible=False,
+                        price_wei=0,
+                        price_unit=0.0,
+                        price_symbol="ETH",
+                        reason=last_err_reason,
+                    )
 
-        self._wallet_stage_elig_cache[cache_key] = results
         return results
 
     async def check_wallet_eligibility(
