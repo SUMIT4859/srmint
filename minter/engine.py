@@ -286,6 +286,7 @@ class MintEngine:
             if target_start_ts > now:
                 wait_seconds = target_start_ts - now
                 await notify(f"⏳ Mint opens at {stage.start_time}.\nStarting countdown ({wait_seconds}s remaining)...")
+                announced_milestones: set[int] = set()
 
                 while True:
                     if self._cancel_requested:
@@ -300,9 +301,11 @@ class MintEngine:
                     if rem_sec <= 10.0:  # T-10 seconds: begin pre-signing!
                         break
 
-                    # Send update at milestones
-                    if int(rem_sec) % 30 == 0 or rem_sec in (60, 30, 20, 15):
-                        await notify(f"⏳ T-{int(rem_sec)}s until mint starts...")
+                    # Emit each milestone at most once even when multiple 0.5s ticks fall in the same integer second
+                    rem_int = int(rem_sec)
+                    if rem_int > 10 and rem_int not in announced_milestones and (rem_int % 30 == 0 or rem_int in (20, 15)):
+                        announced_milestones.add(rem_int)
+                        await notify(f"⏳ T-{rem_int}s until mint starts...")
                     await asyncio.sleep(min(0.5, rem_sec - 10.0))
 
             if self._cancel_requested:

@@ -2834,7 +2834,105 @@ def test_auto_transfer_minted_nfts_and_non_transferable():
     asyncio.run(run_test())
 
 
+def test_no_duplicate_countdown_or_launch_messages():
+    """Verify countdown milestones (T-60s, T-30s, T-20s, T-15s) fire strictly once and double-tapping mint_launch launches once."""
+    from bot import TelegramBot
+    from minter import engine as eng_mod
+    from minter.chain import GasFees
+    from minter.client import CollectionInfo, DropStage
+    from minter.engine import MintEngine, NonceTracker
+    from minter.wallet import WalletAccount, WalletManager
+
+    NonceTracker.reset()
+
+    async def run_test():
+        cfg = AppConfig()
+        cfg.broadcast_lead_ms = 0
+        w = WalletAccount("0x" + "1" * 64, label="W1")
+        fake_now = [1000.0]
+        start_ts = 1061  # Starts at T-61s and steps cleanly across T-60, T-30, T-20, T-15 -> T-10
+        stage = DropStage(
+            uuid="s1", label="Public", stage_type="PUBLIC_SALE", stage_index=0,
+            start_time="19:30:00Z", end_time="", start_timestamp=start_ts, end_timestamp=start_ts + 300,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+        coll = CollectionInfo(
+            name="CountdownTest", slug="cd-test", contract_address="0x" + "2" * 40,
+            image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=0, max_supply=100, stages=[stage],
+        )
+
+        mock_chain = MagicMock()
+        mock_chain.rpc_url = "https://rpc.robinhood.org"
+        mock_chain.fallback_rpc_url = ""
+        mock_chain.timeout_seconds = 5.0
+        mock_chain.get_chain_id = AsyncMock(return_value=4663)
+        mock_chain.get_balances_batch = AsyncMock(return_value={w.address: int(1e18)})
+        mock_chain.get_nonces_batch = AsyncMock(return_value={w.address: 0})
+        mock_chain.get_gas_fees = AsyncMock(return_value=GasFees(20_000_000, 2_000_000, 27_000_000))
+        mock_chain.broadcast_raw_transaction = AsyncMock(return_value="0x" + "a" * 64)
+        mock_chain.wait_for_receipt = AsyncMock(return_value=MagicMock(status=1, gas_used=110000, logs=[]))
+        mock_opensea = MagicMock()
+        mock_opensea.start_heartbeat = MagicMock()
+        mock_opensea.stop_heartbeat = MagicMock()
+
+        seen_progress: list[str] = []
+        engine = MintEngine(cfg, mock_chain, mock_opensea)
+
+        orig_time = eng_mod.time.time
+        orig_sleep = eng_mod.asyncio.sleep
+
+        async def fast_sleep(dt: float):
+            fake_now[0] += max(dt, 0.05)
+
+        eng_mod.time.time = lambda: fake_now[0]
+        eng_mod.asyncio.sleep = fast_sleep
+        try:
+            res = await engine.execute_mint(
+                coll, stage, [w], quantity_per_wallet=1,
+                on_progress=lambda m: seen_progress.append(m),
+            )
+        finally:
+            eng_mod.time.time = orig_time
+            eng_mod.asyncio.sleep = orig_sleep
+
+        assert res[0].status == "SUCCESS"
+        for m in ("T-60s until mint starts", "T-30s until mint starts", "T-20s until mint starts", "T-15s until mint starts"):
+            cnt = sum(1 for msg in seen_progress if m in msg)
+            assert cnt == 1, f"Expected '{m}' exactly 1 time, got {cnt} in {seen_progress}"
+
+        # 2. Verify TelegramBot double-tap mint_launch launches ONLY ONCE
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bcfg = AppConfig()
+            bcfg.telegram_bot_token = "fake:tok"
+            wm = WalletManager(str(tmp / "wallets.json"))
+            wb = wm.add_wallet("0x" + "1" * 64, label="W1")
+            bot = TelegramBot(bcfg, wm)
+            bot.answer_callback = AsyncMock()
+            bot.send_message = AsyncMock(return_value=1)
+            bot.edit_message = AsyncMock()
+            bot._card_sessions[88] = {
+                "message_id": 88, "chat_id": 123, "collection": coll,
+                "selected_stage": stage, "quantity": 1, "selected_wallets": [wb],
+            }
+
+            launches = {"n": 0}
+            async def slow_launch(chat_id, msg_id, job_id=None, session=None):
+                launches["n"] += 1
+                await asyncio.sleep(0.05)
+
+            bot.handle_mint_launch = slow_launch
+            cb_payload = {"id": "cb_dup", "data": "mint_launch", "message": {"chat": {"id": 123}, "message_id": 88}}
+            await bot.handle_callback(cb_payload)
+            await bot.handle_callback(cb_payload)
+            await asyncio.sleep(0.08)
+            assert launches["n"] == 1, f"Expected 1 launch on rapid double-tap, got {launches['n']}"
+
+    asyncio.run(run_test())
+
+
 if __name__ == "__main__":
+    test_no_duplicate_countdown_or_launch_messages()
     test_auto_transfer_minted_nfts_and_non_transferable()
     test_eligibility_retry_no_false_cache_and_refresh()
     test_speed_priority_routing()

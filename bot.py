@@ -52,6 +52,9 @@ class TelegramBot:
         self._active_sessions: dict[int, dict[str, Any]] = {}  # chat_id -> fallback state
         self._active_mints: dict[str, dict[str, Any]] = {}  # job_id -> active mint job
         self._active_mint_tasks: dict[int, asyncio.Task] = {}  # chat_id -> active mint execution task
+        self._launching_jobs: set[str] = set()
+        self._poll_offset: int = 0
+        self._seen_update_ids: set[int] = set()
 
     async def get_http(self) -> httpx.AsyncClient:
         if self._http is None or self._http.is_closed:
@@ -1351,14 +1354,16 @@ class TelegramBot:
             coll: CollectionInfo = session["collection"]
             job_id = f"{coll.slug[:10]}_{msg_id}"
             existing = self._active_mints.get(job_id)
-            if existing and existing.get("task") and not existing["task"].done():
+            if job_id in self._launching_jobs or (existing and existing.get("task") and not existing["task"].done()):
                 await self.send_message(
                     chat_id,
                     f"⚠️ Mint for <b>{coll.name}</b> is already actively running or scheduled!\nSee updates in chat."
                 )
                 return
 
+            self._launching_jobs.add(job_id)
             task = asyncio.create_task(self.handle_mint_launch(chat_id, msg_id, job_id=job_id, session=session))
+            task.add_done_callback(lambda _t, jid=job_id: self._launching_jobs.discard(jid))
             self._active_mint_tasks[chat_id] = task
         elif data == "mint_cancel":
             self._card_sessions.pop(msg_id, None)
@@ -1633,14 +1638,13 @@ class TelegramBot:
     async def run_polling(self) -> None:
         print("[*] OpenSea Telegram Minter Bot is running! Listening for updates...")
         asyncio.create_task(self.warmup_on_startup())
-        offset = 0
 
         while True:
             try:
                 client = await self.get_http()
                 resp = await client.post(
                     f"{self.api_url}/getUpdates",
-                    json={"offset": offset, "timeout": 20},
+                    json={"offset": self._poll_offset, "timeout": 20},
                     timeout=httpx.Timeout(connect=15.0, read=35.0, write=15.0, pool=15.0),
                 )
                 data = resp.json()
@@ -1659,7 +1663,15 @@ class TelegramBot:
 
                 updates = data.get("result", [])
                 for update in updates:
-                    offset = max(offset, update["update_id"] + 1)
+                    uid = update.get("update_id")
+                    if uid is not None:
+                        self._poll_offset = max(self._poll_offset, uid + 1)
+                        if uid in self._seen_update_ids:
+                            continue
+                        self._seen_update_ids.add(uid)
+                        if len(self._seen_update_ids) > 500:
+                            cutoff = uid - 250
+                            self._seen_update_ids = {x for x in self._seen_update_ids if x >= cutoff}
 
                     # Handle Callback Queries (Buttons)
                     if "callback_query" in update:
