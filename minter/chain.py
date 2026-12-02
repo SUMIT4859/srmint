@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -25,6 +25,7 @@ class TransactionReceipt:
     block_number: int
     gas_used: int
     effective_gas_price: int
+    logs: list[dict[str, Any]] = field(default_factory=list)
 
 
 class ChainClient:
@@ -307,6 +308,31 @@ class ChainClient:
         res = await self.rpc_request("eth_call", [tx, "latest"])
         return res
 
+    async def estimate_gas(
+        self,
+        to: str,
+        data: str,
+        from_address: str,
+        value_wei: int = 0,
+        default_gas: int = 120_000,
+    ) -> int:
+        """Estimate gas with 25% safety headroom, returning `default_gas` if RPC estimate fails."""
+        tx: dict[str, Any] = {
+            "from": to_checksum_address(from_address),
+            "to": to_checksum_address(to),
+            "data": data,
+        }
+        if value_wei > 0:
+            tx["value"] = hex(value_wei)
+        try:
+            est_hex = await self.rpc_request("eth_estimateGas", [tx])
+            if isinstance(est_hex, str) and est_hex:
+                est = int(est_hex, 16)
+                return max(85_000, int(est * 1.25))
+        except Exception:
+            pass
+        return default_gas
+
     async def broadcast_raw_transaction(self, raw_tx: bytes) -> str:
         hex_data = f"0x{raw_tx.hex()}"
 
@@ -405,6 +431,7 @@ class ChainClient:
                         block_number=int(res.get("blockNumber", "0x0"), 16),
                         gas_used=int(res.get("gasUsed", "0x0"), 16),
                         effective_gas_price=int(res.get("effectiveGasPrice", "0x0"), 16),
+                        logs=res.get("logs") or [],
                     )
             except Exception:
                 pass

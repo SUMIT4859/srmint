@@ -2563,7 +2563,235 @@ def test_eligibility_retry_no_false_cache_and_refresh():
     asyncio.run(run_test())
 
 
+def test_auto_transfer_minted_nfts_and_non_transferable():
+    """Verify receipt ERC-721/ERC-1155 extraction, default no-transfer, multi-wallet/multi-qty auto-transfer, soulbound 'Not able to send', and /to UI."""
+    from eth_abi import encode
+    from bot import TelegramBot
+    from minter.chain import GasFees, TransactionReceipt
+    from minter.client import CollectionInfo, DropStage
+    from minter.constants import (
+        ERC721_TRANSFER_EVENT_TOPIC,
+        ERC721_TRANSFER_FROM_SELECTOR,
+        ERC1155_SAFE_TRANSFER_FROM_SELECTOR,
+        ERC1155_TRANSFER_BATCH_TOPIC,
+        ERC1155_TRANSFER_SINGLE_TOPIC,
+    )
+    from minter.engine import MintEngine, NonceTracker, WalletMintResult
+    from minter.seadrop import encode_erc721_transfer_from, extract_minted_tokens_from_logs
+    from minter.wallet import WalletAccount, WalletManager
+
+    NonceTracker.reset()
+    contract = "0x" + "9" * 40
+    zero_topic = "0x" + "0" * 64
+    dest = "0x1111111111111111111111111111111111111111"
+    w1 = WalletAccount("0x" + "a" * 64, label="W1")
+    w2 = WalletAccount("0x" + "b" * 64, label="W2")
+
+    def _addr_topic(addr: str) -> str:
+        return "0x" + addr.lower().replace("0x", "").rjust(64, "0")
+
+    def _uint_topic(val: int) -> str:
+        return "0x" + hex(val)[2:].rjust(64, "0")
+
+    # 1. Verify ERC-721 + ERC-1155 log extraction ignores ERC-20 3-topic logs
+    logs_mixed = [
+        {"address": "0x" + "8" * 40, "topics": [ERC721_TRANSFER_EVENT_TOPIC, zero_topic, _addr_topic(w1.address)], "data": "0x" + "1".rjust(64, "0")},
+        {"address": contract, "topics": [ERC721_TRANSFER_EVENT_TOPIC, zero_topic, _addr_topic(w1.address), _uint_topic(101)], "data": "0x"},
+        {"address": contract, "topics": [ERC721_TRANSFER_EVENT_TOPIC, zero_topic, _addr_topic(w1.address), _uint_topic(102)], "data": "0x"},
+    ]
+    extracted_721 = extract_minted_tokens_from_logs(logs_mixed, w1.address, preferred_contract=contract)
+    assert [(t.standard, t.token_id, t.amount) for t in extracted_721] == [("ERC721", 101, 1), ("ERC721", 102, 1)]
+
+    logs_1155 = [
+        {
+            "address": contract,
+            "topics": [ERC1155_TRANSFER_SINGLE_TOPIC, zero_topic, zero_topic, _addr_topic(w1.address)],
+            "data": "0x" + encode(["uint256", "uint256"], [7, 3]).hex(),
+        },
+        {
+            "address": contract,
+            "topics": [ERC1155_TRANSFER_BATCH_TOPIC, zero_topic, zero_topic, _addr_topic(w1.address)],
+            "data": "0x" + encode(["uint256[]", "uint256[]"], [[8], [5]]).hex(),
+        },
+    ]
+    extracted_1155 = extract_minted_tokens_from_logs(logs_1155, w1.address, preferred_contract=contract)
+    assert [(t.standard, t.token_id, t.amount) for t in extracted_1155] == [("ERC1155", 7, 3), ("ERC1155", 8, 5)]
+
+    async def run_test():
+        cfg = AppConfig()
+        cfg.broadcast_lead_ms = 0
+        stage = DropStage(
+            uuid="s1", label="Public", stage_type="PUBLIC_SALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=int(time.time()) - 10, end_timestamp=int(time.time()) + 300,
+            max_per_wallet=5, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+        coll = CollectionInfo(
+            name="TransferDrop", slug="transfer-drop", contract_address=contract,
+            image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=0, max_supply=100, stages=[stage],
+        )
+
+        # 2. Auto-Transfer SENT flow across W1 (qty=2) and W2 (qty=1)
+        tx_wallet_logs: dict[str, list[dict]] = {}
+        broadcasted_raws: list[bytes] = []
+        mock_chain = MagicMock()
+        mock_chain.rpc_url = "https://rpc.robinhood.org"
+        mock_chain.fallback_rpc_url = ""
+        mock_chain.timeout_seconds = 5.0
+        mock_chain.get_chain_id = AsyncMock(return_value=4663)
+        mock_chain.get_balances_batch = AsyncMock(return_value={w1.address: int(1e18), w2.address: int(1e18)})
+        mint_round = {"n": 0}
+
+        async def mock_nonces(addrs):
+            mint_round["n"] += 1
+            return {a: 1 if mint_round["n"] > 1 else 0 for a in addrs}
+
+        mock_chain.get_nonces_batch = mock_nonces
+        mock_chain.get_gas_fees = AsyncMock(return_value=GasFees(20_000_000, 2_000_000, 27_000_000))
+        mock_chain.estimate_gas = AsyncMock(return_value=95_000)
+        mock_chain.call = AsyncMock(return_value="0x")
+
+        async def mock_bcast(raw_tx: bytes) -> str:
+            broadcasted_raws.append(raw_tx)
+            from eth_utils import keccak
+            txh = "0x" + keccak(raw_tx).hex()
+            return txh
+
+        mock_chain.broadcast_raw_transaction = AsyncMock(side_effect=mock_bcast)
+
+        async def mock_wait(tx_hash: str, timeout_seconds=30.0, poll_interval=0.15):
+            # Attach W1 / W2 mint logs to initial mint tx hashes; empty logs for transfer tx hashes
+            if tx_hash in mint_logs_by_hash:
+                return TransactionReceipt(tx_hash, 1, 100, 110_000, 22_000_000, logs=mint_logs_by_hash[tx_hash])
+            return TransactionReceipt(tx_hash, 1, 101, 55_000, 22_000_000, logs=[])
+
+        mint_logs_by_hash: dict[str, list[dict]] = {}
+
+        # Precompute deterministic mint hashes for W1 (nonce 0, qty 2) and W2 (nonce 0, qty 1)
+        from minter.constants import get_fee_recipient
+        from minter.seadrop import encode_public_mint
+        fee_rec = get_fee_recipient(4663)
+        for w, q, tids in [(w1, 2, [501, 502]), (w2, 1, [503])]:
+            cd = encode_public_mint(contract, w.address, q, fee_recipient=fee_rec)
+            _, mh = w.sign_transaction({
+                "type": 2, "chainId": 4663, "nonce": 0,
+                "maxPriorityFeePerGas": 2_000_000, "maxFeePerGas": 27_000_000,
+                "gas": cfg.gas_limit, "to": "0x00005EA00Ac477B1030CE78506496e8C2dE24bf5", "value": 0, "data": cd,
+            })
+            mint_logs_by_hash[mh] = [
+                {"address": contract, "topics": [ERC721_TRANSFER_EVENT_TOPIC, zero_topic, _addr_topic(w.address), _uint_topic(tid)], "data": "0x"}
+                for tid in tids
+            ]
+
+        mock_chain.wait_for_receipt = AsyncMock(side_effect=mock_wait)
+        mock_opensea = MagicMock()
+        mock_opensea.start_heartbeat = MagicMock()
+        mock_opensea.stop_heartbeat = MagicMock()
+
+        engine = MintEngine(cfg, mock_chain, mock_opensea)
+        res_sent = await engine.execute_mint(
+            coll, stage, [w1, w2],
+            wallet_quantities={w1.address: 2, w2.address: 1},
+            transfer_to=dest,
+        )
+        assert all(r.status == "SUCCESS" for r in res_sent)
+        assert res_sent[0].transfer_status == "SENT" and len(res_sent[0].transfer_tx_hashes) == 2
+        assert res_sent[1].transfer_status == "SENT" and len(res_sent[1].transfer_tx_hashes) == 1
+        assert len(broadcasted_raws) == 5  # 2 mints + 3 transfers (2 for W1, 1 for W2)!
+        assert mock_chain.call.await_count == 3  # Pre-flight eth_call run for every token
+
+        # 3. Default mode (no transfer_to): 0 transfers triggered!
+        NonceTracker.reset()
+        mint_round["n"] = 0
+        broadcasted_raws.clear()
+        mock_chain.call.reset_mock()
+        res_default = await engine.execute_mint(coll, stage, [w2], quantity_per_wallet=1)
+        assert res_default[0].status == "SUCCESS"
+        assert res_default[0].transfer_status == ""
+        assert len(broadcasted_raws) == 1
+
+        # 4. Non-transferable / Soulbound NFT (eth_call reverts) -> "Not able to send" & zero wasted gas!
+        NonceTracker.reset()
+        mint_round["n"] = 0
+        broadcasted_raws.clear()
+        mock_chain.call = AsyncMock(side_effect=RuntimeError("RPC Error [eth_call]: execution reverted: Soulbound token"))
+        res_sb = await engine.execute_mint(coll, stage, [w2], quantity_per_wallet=1, transfer_to=dest)
+        assert res_sb[0].status == "SUCCESS"
+        assert res_sb[0].transfer_status == "NOT_ABLE_TO_SEND"
+        assert "Not able to send" in res_sb[0].transfer_error
+        assert "Soulbound" in res_sb[0].transfer_error
+        assert len(broadcasted_raws) == 1  # Strictly mint tx only, 0 transfer tx wasted!
+
+        # 5. Telegram /to command, /to off, Mint Card UI, and Final Summary rendering
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bcfg = AppConfig()
+            bcfg.telegram_bot_token = "fake:tok"
+            wm = WalletManager(str(tmp / "wallets.json"))
+            wb1 = wm.add_wallet("0x" + "a" * 64, label="W1")
+            wb2 = wm.add_wallet("0x" + "b" * 64, label="W2")
+            bot = TelegramBot(bcfg, wm)
+            bot.send_message = AsyncMock(return_value=77)
+            edited: list[tuple[str, dict]] = []
+
+            async def cap_edit(cid, mid, text, reply_markup=None):
+                edited.append((text, reply_markup or {}))
+
+            bot.edit_message = cap_edit
+            bot.answer_callback = AsyncMock()
+            bot.opensea.fetch_collection = AsyncMock(return_value=coll)
+
+            await bot.handle_mint_command(123, "https://opensea.io/collection/transfer-drop")
+            assert bot._card_sessions[77].get("transfer_to", "") == ""
+            assert "Auto-Send: OFF" in str(edited[-1][1])
+
+            # User sets short command /to <address>
+            await bot.handle_message({"chat": {"id": 123}, "message_id": 80, "text": f"/to {dest}"})
+            assert bot._card_sessions[77]["transfer_to"] == dest
+            assert f"{dest[:6]}...{dest[-4:]}" in edited[-1][0]
+
+            # User toggles off with /to off
+            await bot.handle_message({"chat": {"id": 123}, "message_id": 81, "text": "/to off"})
+            assert bot._card_sessions[77]["transfer_to"] == ""
+            assert "Default (stay in mint wallets)" in edited[-1][0]
+
+            # Launch mint with /to set and verify Final Summary prints both Sent & Not able to send!
+            await bot.handle_message({"chat": {"id": 123}, "message_id": 82, "text": f"/to {dest}"})
+            mock_results = [
+                WalletMintResult(
+                    wallet=wb1, quantity=1, tx_hash="0x" + "1" * 64, status="SUCCESS",
+                    explorer_url="https://robin.etherscan.io/tx/0x" + "1" * 64,
+                    transfer_to=dest, transfer_status="SENT", transfer_tx_hashes=["0x" + "2" * 64],
+                ),
+                WalletMintResult(
+                    wallet=wb2, quantity=1, tx_hash="0x" + "3" * 64, status="SUCCESS",
+                    explorer_url="https://robin.etherscan.io/tx/0x" + "3" * 64,
+                    transfer_to=dest, transfer_status="NOT_ABLE_TO_SEND",
+                    transfer_error="Not able to send (Soulbound)",
+                ),
+            ]
+            from minter import engine as eng_mod
+            orig_exec = eng_mod.MintEngine.execute_mint
+
+            async def fake_exec(self_eng, **kwargs):
+                assert kwargs.get("transfer_to") == dest
+                return mock_results
+
+            eng_mod.MintEngine.execute_mint = fake_exec
+            try:
+                bot.send_message.reset_mock()
+                await bot.handle_mint_launch(123, 77, session=bot._card_sessions[77])
+            finally:
+                eng_mod.MintEngine.execute_mint = orig_exec
+
+            final_msg = bot.send_message.call_args.args[1]
+            assert "Sent ->" in final_msg
+            assert "Not able to send" in final_msg
+
+    asyncio.run(run_test())
+
+
 if __name__ == "__main__":
+    test_auto_transfer_minted_nfts_and_non_transferable()
     test_eligibility_retry_no_false_cache_and_refresh()
     test_speed_priority_routing()
     test_proxy_parsing_and_extra_chain_rpcs()

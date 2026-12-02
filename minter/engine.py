@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
-from eth_utils.address import to_checksum_address
+from eth_utils.address import is_address, to_checksum_address
 
 from .chain import ChainClient, GasFees
 from .client import CollectionInfo, DropStage, MintAction, OpenSeaClient
@@ -21,7 +21,12 @@ from .constants import (
     get_fee_recipient,
     get_tx_explorer_url,
 )
-from .seadrop import encode_public_mint
+from .seadrop import (
+    encode_erc721_transfer_from,
+    encode_erc1155_safe_transfer_from,
+    encode_public_mint,
+    extract_minted_tokens_from_logs,
+)
 from .wallet import WalletAccount
 
 
@@ -38,6 +43,11 @@ class WalletMintResult:
     calldata_time_ms: int = 0
     confirm_time_seconds: float = 0.0
     total_time_seconds: float = 0.0
+    transfer_to: str = ""
+    transfer_status: str = ""  # SENT, NOT_ABLE_TO_SEND, SKIPPED_SAME_WALLET
+    transfer_tx_hashes: list[str] = field(default_factory=list)
+    transfer_error: str = ""
+    minted_tokens: list[Any] = field(default_factory=list)
 
 
 class NonceTracker:
@@ -130,6 +140,7 @@ class MintEngine:
         expected_price_wei: int | None = None,
         fast_mode: bool = False,
         custom_gas_usd: float = 0.0,
+        transfer_to: str = "",
         on_progress: Callable[[str], asyncio.Future[Any] | Any] | None = None,
     ) -> list[WalletMintResult]:
         self._cancel_requested = False
@@ -712,6 +723,11 @@ class MintEngine:
                         if rec.status == 1:
                             r.status = "SUCCESS"
                             r.gas_used = rec.gas_used
+                            r.minted_tokens = extract_minted_tokens_from_logs(
+                                getattr(rec, "logs", []) or [],
+                                r.wallet.address,
+                                preferred_contract=collection.contract_address,
+                            )
                         else:
                             r.status = "REVERTED"
                             r.error_message = "Transaction reverted on-chain"
@@ -754,6 +770,16 @@ class MintEngine:
                 f"in <b>{total_elapsed}s</b>! ⚡"
             )
 
+            # 8. Optional Auto-Transfer of minted NFT(s) to user-specified destination wallet
+            if transfer_to and is_address(transfer_to.strip()) and success_count > 0:
+                await self._transfer_minted_nfts(
+                    active_chain=active_chain,
+                    chain_id=chain_id,
+                    results=[r for r in results if r.status == "SUCCESS"],
+                    transfer_to=transfer_to.strip(),
+                    notify=notify,
+                )
+
             return results
 
         finally:
@@ -765,4 +791,136 @@ class MintEngine:
                 await NonceTracker.release_nonces(chain_id, addresses, broadcasted=broadcast_started)
             if should_close_active_chain:
                 await active_chain.close()
+
+    @staticmethod
+    def _format_transfer_error(ex: Exception) -> str:
+        msg = str(ex)
+        decoded = decode_seadrop_error(msg)
+        if decoded:
+            return f"Not able to send ({decoded})"
+        clean = msg.replace("RPC Error [eth_call]: ", "").strip()
+        if len(clean) > 90:
+            clean = clean[:87] + "..."
+        return f"Not able to send ({clean or 'NFT transfer blocked'})"
+
+    async def _transfer_minted_nfts(
+        self,
+        active_chain: ChainClient,
+        chain_id: int,
+        results: list[WalletMintResult],
+        transfer_to: str,
+        notify: Callable[[str], asyncio.Future[Any] | Any],
+    ) -> None:
+        """Simulate & transfer newly minted NFTs per wallet; marks NOT_ABLE_TO_SEND cleanly for soulbound/locked drops."""
+        target_checksum = to_checksum_address(transfer_to)
+        short_target = f"{target_checksum[:6]}...{target_checksum[-4:]}"
+        await notify(f"📤 Auto-transferring minted NFT(s) to <code>{short_target}</code>...")
+
+        addrs = [r.wallet.address for r in results]
+        try:
+            nonces_map, balances_map, gas_fees = await asyncio.gather(
+                active_chain.get_nonces_batch(addrs),
+                active_chain.get_balances_batch(addrs),
+                active_chain.get_gas_fees(
+                    fee_multiplier=self.config.fee_multiplier,
+                    priority_fee_gwei=self.config.max_priority_fee_gwei,
+                ),
+            )
+        except Exception as ex:
+            for r in results:
+                r.transfer_to = target_checksum
+                r.transfer_status = "NOT_ABLE_TO_SEND"
+                r.transfer_error = self._format_transfer_error(ex)
+            await notify(f"⚠️ Auto-transfer failed before broadcast: {r.transfer_error}")
+            return
+
+        async def _send_wallet_tokens(r: WalletMintResult) -> None:
+            r.transfer_to = target_checksum
+            if r.wallet.address.lower() == target_checksum.lower():
+                r.transfer_status = "SKIPPED_SAME_WALLET"
+                return
+            if not r.minted_tokens:
+                r.transfer_status = "NOT_ABLE_TO_SEND"
+                r.transfer_error = "Not able to send (no transferable NFT log in receipt)"
+                return
+
+            nonce = nonces_map.get(r.wallet.address, 0)
+            balance = balances_map.get(r.wallet.address, 0)
+
+            for tok in r.minted_tokens:
+                if tok.standard == "ERC1155":
+                    cdata = encode_erc1155_safe_transfer_from(
+                        r.wallet.address, target_checksum, tok.token_id, tok.amount
+                    )
+                else:
+                    cdata = encode_erc721_transfer_from(r.wallet.address, target_checksum, tok.token_id)
+
+                cdata_hex = "0x" + cdata.hex()
+                # Pre-flight eth_call detects soulbound / non-transferable NFTs without wasting gas!
+                try:
+                    try:
+                        await active_chain.call(tok.contract, cdata_hex, from_address=r.wallet.address)
+                    except TypeError:
+                        await active_chain.call(tok.contract, cdata_hex)
+                except Exception as sim_ex:
+                    r.transfer_status = "NOT_ABLE_TO_SEND"
+                    r.transfer_error = self._format_transfer_error(sim_ex)
+                    return
+
+                if hasattr(active_chain, "estimate_gas"):
+                    gas_limit = await active_chain.estimate_gas(
+                        tok.contract, cdata_hex, from_address=r.wallet.address, default_gas=120_000
+                    )
+                else:
+                    gas_limit = 120_000
+
+                needed_wei = gas_limit * gas_fees.max_fee_per_gas
+                if balance < needed_wei:
+                    r.transfer_status = "NOT_ABLE_TO_SEND"
+                    r.transfer_error = "Not able to send (insufficient ETH for transfer gas)"
+                    return
+
+                tx_dict = {
+                    "type": 2,
+                    "chainId": chain_id,
+                    "nonce": nonce,
+                    "maxPriorityFeePerGas": gas_fees.max_priority_fee_per_gas,
+                    "maxFeePerGas": gas_fees.max_fee_per_gas,
+                    "gas": gas_limit,
+                    "to": to_checksum_address(tok.contract),
+                    "value": 0,
+                    "data": cdata,
+                }
+                raw_bytes, tx_hash = r.wallet.sign_transaction(tx_dict)
+                try:
+                    await active_chain.broadcast_raw_transaction(raw_bytes)
+                    rec = await active_chain.wait_for_receipt(tx_hash, timeout_seconds=30.0, poll_interval=0.2)
+                except Exception as tx_ex:
+                    r.transfer_status = "NOT_ABLE_TO_SEND"
+                    r.transfer_error = self._format_transfer_error(tx_ex)
+                    return
+
+                if rec and rec.status == 1:
+                    r.transfer_tx_hashes.append(tx_hash)
+                    nonce += 1
+                    eff_price = rec.effective_gas_price or gas_fees.max_fee_per_gas
+                    balance = max(0, balance - (rec.gas_used * eff_price))
+                elif rec and rec.status == 0:
+                    r.transfer_status = "NOT_ABLE_TO_SEND"
+                    r.transfer_error = "Not able to send (NFT transfer reverted on-chain)"
+                    return
+                else:
+                    r.transfer_status = "NOT_ABLE_TO_SEND"
+                    r.transfer_error = "Not able to send (timeout waiting for transfer receipt)"
+                    return
+
+            r.transfer_status = "SENT"
+
+        await asyncio.gather(*[_send_wallet_tokens(r) for r in results], return_exceptions=True)
+        sent_cnt = sum(1 for r in results if r.transfer_status == "SENT")
+        fail_cnt = sum(1 for r in results if r.transfer_status == "NOT_ABLE_TO_SEND")
+        if fail_cnt == 0:
+            await notify(f"📤 <b>Auto-Transfer Done:</b> {sent_cnt}/{len(results)} wallet(s) sent to <code>{short_target}</code>!")
+        else:
+            await notify(f"📤 <b>Auto-Transfer Done:</b> {sent_cnt} sent, <b>{fail_cnt} not able to send</b>.")
 

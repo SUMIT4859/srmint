@@ -10,11 +10,12 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from eth_utils.address import is_address, to_checksum_address
 
 from minter.chain import ChainClient
 from minter.client import CollectionInfo, DropStage, OpenSeaClient, WalletEligibility, get_eth_usd_rate
 from minter.config import AppConfig, mask_proxy_url, parse_proxy_list
-from minter.constants import CHAINS, get_chain_info
+from minter.constants import CHAINS, get_chain_info, get_tx_explorer_url
 from minter.engine import MintEngine, WalletMintResult
 from minter.wallet import WalletAccount, WalletManager
 
@@ -164,6 +165,7 @@ class TelegramBot:
             f"🚀 <b>Lead Broadcast:</b> {self.config.broadcast_lead_ms} ms\n\n"
             "<b>Quick Commands:</b>\n"
             "• <code>/mint &lt;url_or_contract&gt;</code> - Inspect Drop (or paste URL/Contract directly)\n"
+            "• <code>/to &lt;address&gt;</code> - Auto-send minted NFTs to wallet (<code>/to off</code> to reset)\n"
             "• <code>/mints</code> - View Active/Scheduled Drops\n"
             "• <code>/wallets</code> - Manage Wallets & Balances\n"
             "• <code>/addwallet &lt;private_key&gt;</code> - Add New Wallet\n"
@@ -237,6 +239,7 @@ class TelegramBot:
         wallets: list[WalletAccount] = session["selected_wallets"]
         fast_mode: bool = bool(session.get("fast_mode", False))
         custom_gas_usd: float = float(session.get("custom_gas_usd", 0.0))
+        transfer_to: str = str(session.get("transfer_to", "") or "")
 
         chain_info = get_chain_info(coll.chain_id)
         now = int(time.time())
@@ -354,6 +357,11 @@ class TelegramBot:
 
             wallet_lines.append(f"{icon} <b>{w.label}</b> (<code>{w.short_address}</code>) — {badge}")
 
+        transfer_line = (
+            f"📤 <b>Auto-Send NFTs:</b> <code>{transfer_to[:6]}...{transfer_to[-4:]}</code> (after mint!)\n"
+            if transfer_to
+            else "📤 <b>Auto-Send NFTs:</b> Default (stay in mint wallets)\n"
+        )
         text = (
             f"🖼️ <b>{coll.name}</b> (<code>{coll.slug}</code>)\n\n"
             f"🔗 <b>Network:</b> {chain_info['name']} (ID: {coll.chain_id})\n"
@@ -363,6 +371,7 @@ class TelegramBot:
             f"💰 <b>Mint Price:</b> {price_display}\n"
             f"🛡️ <b>Price Guard:</b> 🔒 Locked to {guard_label} (Auto-cancels if changed!)\n"
             f"⛽ <b>Gas Mode:</b> {'🔥 <b>GAS WAR ($' + f'{custom_gas_usd:.2f})</b>' if custom_gas_usd > 0 else ('⚡ <b>FAST (Max Priority)</b>' if fast_mode else '🟢 Normal')}\n"
+            f"{transfer_line}"
             f"⏱️ <b>Status:</b> {status_text}\n"
             f"🔢 <b>Quantity per Wallet:</b> {qty}\n\n"
             f"👥 <b>Selected Wallets ({len(wallets)}/{len(all_configured_wallets)}):</b>\n"
@@ -439,6 +448,13 @@ class TelegramBot:
             {"text": "💵 Set Custom $", "callback_data": "prompt_custom_gas"},
         ])
 
+        send_btn_text = (
+            f"📤 Send To: {transfer_to[:6]}...{transfer_to[-4:]}"
+            if transfer_to
+            else "📤 Auto-Send: OFF (/to)"
+        )
+        buttons.append([{"text": send_btn_text, "callback_data": "prompt_transfer_to"}])
+
         # Fire Button
         if len(wallets) == 0:
             fire_label = "⚠️ SELECT AT LEAST 1 WALLET"
@@ -471,6 +487,7 @@ class TelegramBot:
         wallets: list[WalletAccount] = session["selected_wallets"]
         fast_mode: bool = bool(session.get("fast_mode", False))
         custom_gas_usd: float = float(session.get("custom_gas_usd", 0.0))
+        transfer_to: str = str(session.get("transfer_to", "") or "")
         expected_price_wei: int = session.get("expected_price_wei", stage.price_wei)
 
         if not wallets:
@@ -645,17 +662,20 @@ class TelegramBot:
         await self.edit_message(chat_id, message_id, f"🚀 <b>Minting Initiated for {coll.name}!</b> Updates will follow below:")
 
         try:
-            results: list[WalletMintResult] = await job_engine.execute_mint(
-                collection=coll,
-                stage=stage,
-                wallets=wallets,
-                quantity_per_wallet=qty,
-                wallet_quantities=wallet_quantities,
-                expected_price_wei=expected_price_wei,
-                fast_mode=fast_mode,
-                custom_gas_usd=custom_gas_usd,
-                on_progress=on_progress,
-            )
+            exec_kwargs: dict[str, Any] = {
+                "collection": coll,
+                "stage": stage,
+                "wallets": wallets,
+                "quantity_per_wallet": qty,
+                "wallet_quantities": wallet_quantities,
+                "expected_price_wei": expected_price_wei,
+                "fast_mode": fast_mode,
+                "custom_gas_usd": custom_gas_usd,
+                "on_progress": on_progress,
+            }
+            if transfer_to:
+                exec_kwargs["transfer_to"] = transfer_to
+            results: list[WalletMintResult] = await job_engine.execute_mint(**exec_kwargs)
         except asyncio.CancelledError:
             job_engine.cancel()
             await self.send_message(
@@ -724,6 +744,22 @@ class TelegramBot:
                 details.append(f"Gas: {r.gas_used}")
             if details:
                 line += f" ({' | '.join(details)})"
+            t_status = getattr(r, "transfer_status", "")
+            if t_status == "SENT":
+                t_dest = getattr(r, "transfer_to", "")
+                short_dest = f"{t_dest[:6]}...{t_dest[-4:]}" if len(t_dest) >= 12 else t_dest
+                t_hashes = getattr(r, "transfer_tx_hashes", []) or []
+                links = ", ".join(
+                    f"<a href='{get_tx_explorer_url(coll.chain_id, th)}'>{th[:10]}...{th[-6:]}</a>"
+                    for th in t_hashes
+                )
+                link_part = f" ({links})" if links else ""
+                line += f"\n   📤 Sent -> <code>{short_dest}</code>{link_part}"
+            elif t_status == "NOT_ABLE_TO_SEND":
+                t_err = getattr(r, "transfer_error", "") or "Not able to send"
+                line += f"\n   ⚠️ <b>{t_err}</b>"
+            elif t_status == "SKIPPED_SAME_WALLET":
+                line += "\n   📤 Transfer: Skipped (already in target wallet)"
             if r.error_message:
                 line += f"\n   Err: <i>{r.error_message[:60]}</i>"
             summary_lines.append(line)
@@ -1204,6 +1240,13 @@ class TelegramBot:
                 text="💡 To set exact custom $ max gas, send: /gas <amount> (e.g. /gas 0.75 or /gas 2.50). Send /gas 0 to reset.",
                 show_alert=True,
             )
+        elif data == "prompt_transfer_to":
+            cur_to = str((session or {}).get("transfer_to", "") or "")
+            if cur_to:
+                alert_txt = f"📤 Current Auto-Send Target: {cur_to}\n\nSend /to <new_0x_address> to change, or /to off to keep NFTs in mint wallets."
+            else:
+                alert_txt = "💡 Send /to <0xWalletAddress> (or /transfer <0x...>) to auto-send all minted NFTs after mint. Default: stays in mint wallets."
+            await self.answer_callback(cb_id, text=alert_txt, show_alert=True)
         elif data.startswith("toggle_wallet_"):
             idx = int(data.split("_")[-1])
             if session:
@@ -1396,6 +1439,51 @@ class TelegramBot:
                     chat_id,
                     "Usage: <code>/gas &lt;usd_amount&gt;</code>\nExample: <code>/gas 0.50</code>, <code>/gas 1.50</code> (or <code>/gas 0</code> to reset to Normal)",
                 )
+
+        elif text.split(maxsplit=1)[0].split("@", 1)[0].lower() in ("/to", "/transfer"):
+            parts = text.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                await self.send_message(
+                    chat_id,
+                    "📤 <b>Auto-Transfer Minted NFTs:</b>\n"
+                    "• Set target: <code>/to 0xYourWalletAddress</code>\n"
+                    "• Turn off (default): <code>/to off</code>\n\n"
+                    "<i>(First open a drop with /mint &lt;url&gt;, then send /to 0x... before firing!)</i>",
+                )
+            else:
+                arg = parts[1].strip()
+                active_s = self._active_sessions.get(chat_id)
+                if not active_s:
+                    await self.send_message(
+                        chat_id,
+                        "ℹ️ No active mint card found. First run <code>/mint &lt;url&gt;</code> to open a card, then send <code>/to 0x...</code>!",
+                    )
+                elif arg.lower() in ("off", "clear", "none", "default", "0", "reset"):
+                    active_s["transfer_to"] = ""
+                    await self.send_message(
+                        chat_id,
+                        "🔄 <b>Auto-Send Turned OFF:</b> Minted NFTs will stay in each minting wallet (default).",
+                    )
+                    card_mid = active_s.get("message_id")
+                    if card_mid:
+                        await self.render_mint_card(chat_id, card_mid)
+                elif is_address(arg):
+                    checksum_dest = to_checksum_address(arg)
+                    active_s["transfer_to"] = checksum_dest
+                    await self.send_message(
+                        chat_id,
+                        f"📤 <b>Auto-Send Set:</b> All minted NFTs from this drop will automatically transfer to:\n"
+                        f"<code>{checksum_dest}</code>\n\n"
+                        f"<i>(Send <code>/to off</code> to cancel auto-transfer.)</i>",
+                    )
+                    card_mid = active_s.get("message_id")
+                    if card_mid:
+                        await self.render_mint_card(chat_id, card_mid)
+                else:
+                    await self.send_message(
+                        chat_id,
+                        "❌ <b>Invalid wallet address!</b>\nUsage: <code>/to 0x1234...abcd</code> or <code>/to off</code>",
+                    )
 
         elif text.startswith("/addwallet"):
             # Delete the incoming message with private key immediately for security!

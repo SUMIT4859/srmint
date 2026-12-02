@@ -20,6 +20,13 @@ GET_MINT_STATS_SELECTOR = bytes.fromhex("840e15d4")
 # Multicall3 aggregate3 selector
 MULTICALL3_AGGREGATE3_SELECTOR = bytes.fromhex("82ad56cb")
 
+# NFT transfer selectors & event topic0 hashes (ERC-721 + ERC-1155)
+ERC721_TRANSFER_FROM_SELECTOR = bytes.fromhex("23b872dd")
+ERC1155_SAFE_TRANSFER_FROM_SELECTOR = bytes.fromhex("f242432a")
+ERC721_TRANSFER_EVENT_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+ERC1155_TRANSFER_SINGLE_TOPIC = "0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62"
+ERC1155_TRANSFER_BATCH_TOPIC = "0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb"
+
 # OpenSea Site and API URLs
 SITE_URL = "https://opensea.io"
 GRAPHQL_URL = "https://gql.opensea.io/graphql"
