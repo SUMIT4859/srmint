@@ -771,20 +771,86 @@ class TelegramBot:
         }
         await self.send_message(chat_id, "\n".join(lines), reply_markup=keyboard)
 
+    def _format_priority_summary(self, w_count: int) -> str:
+        """Render a concise Speed-Priority Routing summary using OpenSeaClient's measured slot tiers."""
+        if not hasattr(self.opensea, "get_slot_tiers") or not hasattr(self.opensea, "build_slot_schedule"):
+            return ""
+        lat_map = getattr(self.opensea, "_slot_latency_ms", {})
+        failed_set = getattr(self.opensea, "_slot_failed", set())
+        if not lat_map:
+            return ""
+        fast_slots, slow_slots, usable = self.opensea.get_slot_tiers()
+        if not fast_slots or not any(s in lat_map and s not in failed_set for s in usable):
+            return ""
+
+        def _short_slot_name(slot: str | None) -> str:
+            ms = int(round(lat_map.get(slot, 0)))
+            name = "Direct" if slot is None else mask_proxy_url(slot).replace("http://", "")
+            return f"{name} ({ms}ms)" if ms > 0 else name
+
+        fast_desc = ", ".join(_short_slot_name(s) for s in fast_slots[:4])
+        if len(fast_slots) > 4:
+            fast_desc += f" +{len(fast_slots) - 4} more"
+
+        target_w = w_count if w_count > 0 else 9
+        schedule = self.opensea.build_slot_schedule(target_w)
+        fast_set = set(fast_slots)
+        fast_wallet_cnt = sum(1 for s in schedule if s in fast_set)
+        if slow_slots:
+            overflow_cnt = len(schedule) - fast_wallet_cnt
+            extra_note = (
+                f"; {overflow_cnt} overflow to slower IPs"
+                if overflow_cnt > 0
+                else " (slower IPs skipped!)"
+            )
+            return (
+                f"⚡ <b>Speed-Priority:</b> Fast tier [<code>{fast_desc}</code>] "
+                f"handles <b>{fast_wallet_cnt}/{len(schedule)}</b> wallets first (max 3/IP){extra_note}"
+            )
+        per_ip = max(1, (len(schedule) + len(usable) - 1) // max(1, len(usable)))
+        return f"⚡ <b>Speed-Priority:</b> Fastest-first balanced across {len(usable)} IPs (~{per_ip}/IP)"
+
     async def handle_proxies_menu(self, chat_id: int) -> None:
         proxies = list(getattr(self.opensea, "proxies", []))
         w_count = self.wallets.count()
         total_ips = len(proxies) + 1
+        lat_map = getattr(self.opensea, "_slot_latency_ms", {})
+        failed_set = getattr(self.opensea, "_slot_failed", set())
+
+        if lat_map and hasattr(self.opensea, "get_slot_tiers"):
+            _, _, ordered_slots = self.opensea.get_slot_tiers([None] + proxies)
+        else:
+            ordered_slots = [None] + proxies
+
+        schedule = (
+            self.opensea.build_slot_schedule(w_count, slots=[None] + proxies)
+            if w_count > 0 and hasattr(self.opensea, "build_slot_schedule")
+            else []
+        )
+        load_counts: dict[str | None, int] = {}
+        for s in schedule:
+            load_counts[s] = load_counts.get(s, 0) + 1
+
         lines = [
             f"🛡️ <b>OpenSea Proxy Pool ({len(proxies)} Proxies + 1 Server Direct = {total_ips} IPs):</b>\n",
-            "• <b>Slot #0:</b> <code>Direct (Server IP)</code>",
         ]
-        for idx, px in enumerate(proxies, start=1):
-            lines.append(f"• <b>Proxy #{idx}:</b> <code>{mask_proxy_url(px)}</code>")
+        for rank, slot in enumerate(ordered_slots, start=1):
+            base_label = "Direct (Server IP)" if slot is None else mask_proxy_url(slot)
+            if slot in failed_set:
+                speed_tag = " — ❌ <i>Failed</i>"
+            elif slot in lat_map:
+                speed_tag = f" — <b>{int(round(lat_map[slot]))}ms</b>"
+            else:
+                speed_tag = ""
+            alloc_tag = f" <i>[{load_counts.get(slot, 0)}w]</i>" if w_count > 0 and schedule else ""
+            lines.append(f"• <b>#{rank}:</b> <code>{base_label}</code>{speed_tag}{alloc_tag}")
 
-        per_ip = max(1, (w_count + total_ips - 1) // total_ips) if w_count > 0 else 0
         lines.append("")
-        if proxies:
+        priority_line = self._format_priority_summary(w_count)
+        if priority_line:
+            lines.append(priority_line)
+        elif proxies:
+            per_ip = max(1, (w_count + total_ips - 1) // total_ips) if w_count > 0 else 0
             lines.append(f"📊 <b>Load Balance:</b> ~{per_ip} wallet(s) per IP (across {w_count} wallets)")
         else:
             lines.append("⚡ <b>Mode:</b> Smart Wave (No proxies set — Top 5 full speed, rest staggered)")
@@ -838,6 +904,9 @@ class TelegramBot:
             else:
                 lines.append(f"❌ <code>{res['label']}</code> — <i>{res['error']}</i>")
         lines.append(f"\n📊 <b>Healthy IPs:</b> {ok_count}/{len(results)}")
+        priority_line = self._format_priority_summary(self.wallets.count())
+        if priority_line:
+            lines.append(priority_line)
         if wait_id:
             await self.edit_message(chat_id, wait_id, "\n".join(lines))
         else:
@@ -971,6 +1040,9 @@ class TelegramBot:
                         report.append(f"   • ✅ <code>{res['label']}</code>: <b>{res['warm_ms']}ms</b> (cold: {res['cold_ms']}ms)")
                     else:
                         report.append(f"   • ❌ <code>{res['label']}</code>: <i>{res['error']}</i>")
+                priority_line = self._format_priority_summary(self.wallets.count())
+                if priority_line:
+                    report.append(f"   {priority_line}")
                 report.append("")
             else:
                 t1 = time.time()
@@ -1426,8 +1498,22 @@ class TelegramBot:
 
     # ------------------ Telegram Polling Loop ------------------
 
+    async def warmup_on_startup(self) -> None:
+        """Warm RPCs and benchmark Direct + OpenSea proxy speeds in the background at startup."""
+        try:
+            tasks = []
+            if hasattr(self.opensea, "benchmark_slot_latencies"):
+                tasks.append(self.opensea.benchmark_slot_latencies())
+            if hasattr(self.chain, "warmup_all_rpcs"):
+                tasks.append(self.chain.warmup_all_rpcs())
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        except Exception:
+            pass
+
     async def run_polling(self) -> None:
         print("[*] OpenSea Telegram Minter Bot is running! Listening for updates...")
+        asyncio.create_task(self.warmup_on_startup())
         offset = 0
 
         while True:

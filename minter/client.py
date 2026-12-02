@@ -263,6 +263,8 @@ class OpenSeaClient:
         self._ip_slots: list[str | None] = [None] + list(self.proxies)
         self._wallet_proxy_map: dict[str, str | None] = {}
         self._proxy_cooloff: dict[str, float] = {}
+        self._slot_latency_ms: dict[str | None, float] = {}
+        self._slot_failed: set[str | None] = set()
         self._client: httpx.AsyncClient | None = None
         self._rest_client: httpx.AsyncClient | None = None
         self._rest_clients: dict[str | None, httpx.AsyncClient] = {}
@@ -286,6 +288,8 @@ class OpenSeaClient:
         self._ip_slots = [None] + list(self.proxies)
         self._wallet_proxy_map.clear()
         self._proxy_cooloff.clear()
+        self._slot_latency_ms.clear()
+        self._slot_failed.clear()
         self._authenticated_wallets.clear()
         self._wallet_tokens.clear()
         self._wallet_stage_elig_cache.clear()
@@ -298,41 +302,127 @@ class OpenSeaClient:
                 await rcl.aclose()
         self._rest_clients.clear()
 
-    def assign_wallet_proxies(self, wallets: list[WalletAccount]) -> dict[str, str | None]:
-        """Distribute wallets evenly across Direct + healthy proxy IP slots (max ~3-4/IP)."""
+    def get_slot_tiers(
+        self, slots: list[str | None] | None = None
+    ) -> tuple[list[str | None], list[str | None], list[str | None]]:
+        """Partition active slots into (fast_slots, slow_slots, ordered_usable) based on measured latencies."""
+        active = list(slots) if slots is not None else self._active_ip_slots()
+        if not active:
+            return [], [], []
+
+        measured_healthy = [
+            s for s in active if s not in self._slot_failed and s in self._slot_latency_ms
+        ]
+        if not measured_healthy:
+            return list(active), [], list(active)
+
+        def _sort_key(item: tuple[int, str | None]) -> tuple[float, int, int]:
+            orig_idx, slot = item
+            if slot in self._slot_failed:
+                return (99999.0, 1, orig_idx)
+            lat = self._slot_latency_ms.get(slot)
+            if lat is not None:
+                return (lat, 0 if slot is None else 1, orig_idx)
+            return (9999.0, 0 if slot is None else 1, orig_idx)
+
+        ordered = [s for _, s in sorted(enumerate(active), key=_sort_key)]
+        healthy_usable = [s for s in ordered if s not in self._slot_failed]
+        usable = healthy_usable if healthy_usable else ordered
+
+        measured_usable = [s for s in usable if s in self._slot_latency_ms]
+        if not measured_usable:
+            return list(usable), [], list(usable)
+
+        fastest_ms = max(1.0, self._slot_latency_ms[measured_usable[0]])
+        fast_cutoff_ms = max(fastest_ms * 3.0, fastest_ms + 65.0)
+        fast_slots = [
+            s for s in usable
+            if s in self._slot_latency_ms and self._slot_latency_ms[s] <= fast_cutoff_ms
+        ]
+        if not fast_slots:
+            fast_slots = [usable[0]]
+        slow_slots = [s for s in usable if s not in fast_slots]
+        return fast_slots, slow_slots, usable
+
+    def build_slot_schedule(self, num_wallets: int, slots: list[str | None] | None = None) -> list[str | None]:
+        """Compute speed-prioritized IP slot assignments for N wallets while keeping <=3 wallets/IP safe."""
+        active = list(slots) if slots is not None else self._active_ip_slots()
+        if num_wallets <= 0 or not active:
+            return []
+
+        fast_slots, slow_slots, usable = self.get_slot_tiers(active)
+        if not any(s in self._slot_latency_ms and s not in self._slot_failed for s in active):
+            return [usable[i % len(usable)] for i in range(num_wallets)]
+
+        max_safe_per_ip = 3
+        counts: dict[str | None, int] = {s: 0 for s in usable}
+        schedule: list[str | None] = []
+
+        # Phase 1: Fill Fast Tier slots evenly (1, then 2, then 3 wallets/IP) before touching slower IPs
+        for round_cap in range(1, max_safe_per_ip + 1):
+            for s in fast_slots:
+                if len(schedule) >= num_wallets:
+                    return schedule
+                if counts[s] < round_cap:
+                    schedule.append(s)
+                    counts[s] += 1
+
+        # Phase 2: Spread remaining wallets evenly across slower overflow slots (up to 3/IP)
+        for round_cap in range(1, max_safe_per_ip + 1):
+            for s in slow_slots:
+                if len(schedule) >= num_wallets:
+                    return schedule
+                if counts[s] < round_cap:
+                    schedule.append(s)
+                    counts[s] += 1
+
+        # Phase 3: Above 3*usable slots, round-robin fastest-first across all usable slots
+        extra_idx = 0
+        while len(schedule) < num_wallets:
+            schedule.append(usable[extra_idx % len(usable)])
+            extra_idx += 1
+        return schedule
+
+    def assign_wallet_proxies(
+        self,
+        wallets: list[WalletAccount],
+        preserve_existing: bool = False,
+    ) -> dict[str, str | None]:
+        """Distribute wallets across Direct + proxy IP slots using speed-priority scheduling."""
         slots = self._active_ip_slots()
+        slot_set = set(slots)
+        if preserve_existing and wallets and all(
+            w.address.lower() in self._wallet_proxy_map
+            and self._wallet_proxy_map[w.address.lower()] in slot_set
+            for w in wallets
+        ):
+            return {w.address.lower(): self._wallet_proxy_map[w.address.lower()] for w in wallets}
+
+        schedule = self.build_slot_schedule(len(wallets), slots=slots)
         assigned: dict[str, str | None] = {}
         for idx, w in enumerate(wallets):
             addr = w.address.lower()
-            target_slot = slots[idx % len(slots)]
+            target_slot = schedule[idx]
             prev_slot = self._wallet_proxy_map.get(addr, target_slot)
-            # Keep existing valid slot if it's still active and wasn't pushed to wrong pool,
-            # otherwise rebind cleanly so slots stay evenly balanced.
-            if addr not in self._wallet_proxy_map or prev_slot not in slots:
-                self._wallet_proxy_map[addr] = target_slot
+            was_mapped = addr in self._wallet_proxy_map
+            self._wallet_proxy_map[addr] = target_slot
+            if was_mapped and prev_slot != target_slot:
                 old_cl = self._wallet_clients.pop(addr, None)
                 if old_cl and not old_cl.is_closed:
                     try:
                         asyncio.get_running_loop().create_task(old_cl.aclose())
                     except RuntimeError:
                         pass
-            else:
-                self._wallet_proxy_map[addr] = target_slot
-                if prev_slot != target_slot:
-                    old_cl = self._wallet_clients.pop(addr, None)
-                    if old_cl and not old_cl.is_closed:
-                        try:
-                            asyncio.get_running_loop().create_task(old_cl.aclose())
-                        except RuntimeError:
-                            pass
-            assigned[addr] = self._wallet_proxy_map[addr]
+            assigned[addr] = target_slot
         return assigned
 
     def get_wallet_proxy(self, wallet_address: str) -> str | None:
         addr = wallet_address.lower()
         if addr not in self._wallet_proxy_map:
             slots = self._active_ip_slots()
-            self._wallet_proxy_map[addr] = slots[len(self._wallet_proxy_map) % len(slots)]
+            _, _, ordered = self.get_slot_tiers(slots)
+            target_list = ordered if ordered else slots
+            self._wallet_proxy_map[addr] = target_list[len(self._wallet_proxy_map) % len(target_list)]
         proxy_url = self._wallet_proxy_map[addr]
         if proxy_url and time.time() < self._proxy_cooloff.get(proxy_url, 0.0):
             self._wallet_proxy_map[addr] = None
@@ -345,9 +435,13 @@ class OpenSeaClient:
             return sum(1 for w in active_wallets if self.get_wallet_proxy(w.address) == target_slot)
         return max(1, sum(1 for v in self._wallet_proxy_map.values() if v == target_slot))
 
-    def get_wallet_slot_indices(self, wallets: list[WalletAccount]) -> dict[str, tuple[int, int]]:
+    def get_wallet_slot_indices(
+        self,
+        wallets: list[WalletAccount],
+        preserve_existing: bool = False,
+    ) -> dict[str, tuple[int, int]]:
         """For each wallet address, return (index_within_same_ip, total_wallets_on_that_ip)."""
-        self.assign_wallet_proxies(wallets)
+        self.assign_wallet_proxies(wallets, preserve_existing=preserve_existing)
         buckets: dict[str | None, list[str]] = {}
         for w in wallets:
             slot = self.get_wallet_proxy(w.address)
@@ -487,8 +581,9 @@ class OpenSeaClient:
         await asyncio.gather(*coros, return_exceptions=True)
 
     async def test_proxies_opensea(self, proxies: list[str] | None = None) -> list[dict[str, Any]]:
-        """Test Direct + all proxies against OpenSea GraphQL (handshake + warm RTT)."""
-        targets: list[str | None] = [None] + parse_proxy_list(proxies if proxies is not None else self.proxies)
+        """Test Direct + all proxies against OpenSea GraphQL (handshake + warm RTT) and cache slot speeds."""
+        parsed_arg = parse_proxy_list(proxies) if proxies is not None else list(self.proxies)
+        targets: list[str | None] = [None] + parsed_arg
 
         async def _probe(slot: str | None) -> dict[str, Any]:
             label = "Direct (Server IP)" if slot is None else mask_proxy_url(slot)
@@ -524,7 +619,38 @@ class OpenSeaClient:
             except Exception as ex:
                 return {"label": label, "proxy": slot, "ok": False, "status_code": 0, "cold_ms": 0, "warm_ms": 0, "error": f"{type(ex).__name__}: {str(ex)[:60]}"}
 
-        return list(await asyncio.gather(*[_probe(s) for s in targets]))
+        raw_results = list(await asyncio.gather(*[_probe(s) for s in targets]))
+        if proxies is None or parsed_arg == self.proxies:
+            for res in raw_results:
+                slot = res.get("proxy")
+                if res.get("ok"):
+                    self._slot_failed.discard(slot)
+                    self._slot_latency_ms[slot] = float(max(1, res.get("warm_ms", 1)))
+                else:
+                    self._slot_failed.add(slot)
+                    self._slot_latency_ms[slot] = 99999.0
+            if not self._heartbeat_tasks:
+                self._wallet_proxy_map.clear()
+
+        raw_results.sort(
+            key=lambda r: (
+                0 if r.get("ok") else 1,
+                r.get("warm_ms", 99999) if r.get("ok") else 99999,
+                0 if r.get("proxy") is None else 1,
+            )
+        )
+        return raw_results
+
+    async def benchmark_slot_latencies(self, force: bool = False) -> dict[str | None, float]:
+        """Measure Direct + active proxy latencies once if missing or when forced."""
+        slots = self._active_ip_slots()
+        if not force and slots and all(s in self._slot_latency_ms or s in self._slot_failed for s in slots):
+            return dict(self._slot_latency_ms)
+        try:
+            await self.test_proxies_opensea()
+        except Exception:
+            pass
+        return dict(self._slot_latency_ms)
 
     async def close(self) -> None:
         self.stop_heartbeat()
@@ -875,7 +1001,11 @@ class OpenSeaClient:
                 raise
 
     async def authenticate_all_wallets(self, wallets: list[WalletAccount], chain_id: int, slug: str) -> None:
-        """Assign proxy IP slots and authenticate multiple wallets concurrently."""
+        """Benchmark unmeasured IP slots, assign speed-priority proxy slots, and authenticate concurrently."""
+        if self.proxies and not self._wallet_clients:
+            slots = self._active_ip_slots()
+            if not all(s in self._slot_latency_ms or s in self._slot_failed for s in slots):
+                await self.benchmark_slot_latencies()
         self.assign_wallet_proxies(wallets)
         tasks = [self.authenticate_wallet(w, chain_id, slug) for w in wallets]
         await asyncio.gather(*tasks, return_exceptions=True)

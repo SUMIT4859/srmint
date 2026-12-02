@@ -2324,7 +2324,102 @@ def test_single_t10_probe_smart_wave_and_telegram_proxies():
     asyncio.run(run_test())
 
 
+def test_speed_priority_routing():
+    """Verify Fast Tier IPs (Direct + Ashburn) handle top wallets first without exceeding 3/IP, plus dead-proxy skip and /proxies UI."""
+    from bot import TelegramBot
+    from minter.client import OpenSeaClient
+    from minter.wallet import WalletAccount, WalletManager
+
+    ash1 = "http://u:p@207.152.74.217:9450"
+    ash2 = "http://u:p@207.152.74.56:9289"
+    eu1 = "http://u:p@51.146.34.223:8688"
+    eu2 = "http://u:p@179.61.172.211:6762"
+    eu3 = "http://u:p@82.23.91.223:7982"
+
+    # Deliberately configure unsorted order (EU first, Ashburn last) to verify speed sorting!
+    os_client = OpenSeaClient(proxies=[eu1, eu2, eu3, ash1, ash2])
+    os_client._slot_latency_ms = {
+        None: 15.0,
+        ash1: 33.0,
+        ash2: 40.0,
+        eu1: 167.0,
+        eu2: 178.0,
+        eu3: 201.0,
+    }
+
+    # 1. With 9 wallets: all 9 should land on Fast Tier (Direct, Ashburn-1, Ashburn-2), 3/IP, 0 on slow EU!
+    wallets_9 = [WalletAccount("0x" + f"{i:064x}", label=f"W{i}") for i in range(1, 10)]
+    assigned_9 = os_client.assign_wallet_proxies(wallets_9)
+    assert set(assigned_9.values()) == {None, ash1, ash2}, f"Slow EU proxies used unnecessarily: {assigned_9}"
+    assert assigned_9[wallets_9[0].address.lower()] is None  # Fastest Direct -> W1
+    assert assigned_9[wallets_9[1].address.lower()] == ash1  # 2nd fastest -> W2
+    assert assigned_9[wallets_9[2].address.lower()] == ash2  # 3rd fastest -> W3
+    slot_counts_9 = {s: sum(1 for v in assigned_9.values() if v == s) for s in (None, ash1, ash2)}
+    assert all(c == 3 for c in slot_counts_9.values()), f"Expected 3 wallets per fast slot, got {slot_counts_9}"
+
+    # 2. Verify preserve_existing keeps W2..W9 warm clients intact when W1 pre-signs before T-0
+    dummy_cl = MagicMock()
+    dummy_cl.is_closed = False
+    dummy_cl.aclose = AsyncMock()
+    os_client._wallet_clients[wallets_9[1].address.lower()] = dummy_cl
+    t0_info = os_client.get_wallet_slot_indices(wallets_9[1:], preserve_existing=True)
+    assert os_client._wallet_clients.get(wallets_9[1].address.lower()) is dummy_cl
+    assert t0_info[wallets_9[3].address][1] == 2  # Direct now has 2 remaining (W4, W7)
+
+    # 3. With 13 wallets: 9 stay on Fast Tier (<=3/IP), 4 overflow cleanly to EU slots (<=2/IP)
+    wallets_13 = [WalletAccount("0x" + f"{i:064x}", label=f"W{i}") for i in range(1, 14)]
+    assigned_13 = os_client.assign_wallet_proxies(wallets_13)
+    fast_cnt = sum(1 for v in assigned_13.values() if v in {None, ash1, ash2})
+    eu_cnt = sum(1 for v in assigned_13.values() if v in {eu1, eu2, eu3})
+    assert fast_cnt == 9 and eu_cnt == 4, f"Expected 9 fast + 4 overflow, got {fast_cnt} fast / {eu_cnt} eu"
+
+    # 4. Dead/failed proxy is skipped even when fewer fast slots exist
+    os_client._slot_failed.add(eu2)
+    os_client._slot_latency_ms[eu2] = 99999.0
+    assigned_13_no_eu2 = os_client.assign_wallet_proxies(wallets_13)
+    assert eu2 not in assigned_13_no_eu2.values(), "Failed proxy must not receive wallets when healthy slots have room"
+
+    # 5. Similar latencies across all slots still spread 1 wallet per IP cleanly
+    uniform_client = OpenSeaClient(proxies=[eu1, eu2, eu3, ash1, ash2])
+    uniform_client._slot_latency_ms = {None: 200.0, eu1: 210.0, eu2: 220.0, eu3: 230.0, ash1: 240.0, ash2: 250.0}
+    assigned_6 = uniform_client.assign_wallet_proxies(wallets_9[:6])
+    assert len(set(assigned_6.values())) == 6, f"Expected all 6 distinct IPs used first, got {assigned_6}"
+
+    # 6. Verify /proxies UI displays speed ranking & priority routing summary, and set_proxies clears latency cache
+    async def run_ui_test():
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bcfg = AppConfig()
+            bcfg.telegram_bot_token = "fake:tok"
+            wm = WalletManager(str(tmp / "wallets.json"))
+            for i in range(1, 10):
+                wm.add_wallet("0x" + f"{i:064x}", label=f"W{i}")
+            bot = TelegramBot(bcfg, wm)
+            bot.opensea = os_client
+            sent_msgs: list[str] = []
+
+            async def cap_send(cid, text, reply_markup=None):
+                sent_msgs.append(text)
+                return len(sent_msgs)
+
+            bot.send_message = cap_send
+            os_client._slot_failed.clear()
+            os_client._slot_latency_ms[eu2] = 178.0
+            await bot.handle_proxies_menu(123)
+            assert sent_msgs
+            msg_text = sent_msgs[-1]
+            assert "15ms" in msg_text and "33ms" in msg_text and "40ms" in msg_text
+            assert "9/9" in msg_text and "Speed-Priority" in msg_text
+
+            await os_client.set_proxies([ash1])
+            assert os_client._slot_latency_ms == {}
+            assert os_client._slot_failed == set()
+
+    asyncio.run(run_ui_test())
+
+
 if __name__ == "__main__":
+    test_speed_priority_routing()
     test_proxy_parsing_and_extra_chain_rpcs()
     test_multi_proxy_routing_and_403_fallback()
     test_single_t10_probe_smart_wave_and_telegram_proxies()

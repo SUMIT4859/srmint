@@ -369,7 +369,7 @@ class MintEngine:
                 await notify("📡 T-10s: Checking for advance allowlist calldata (single attempt)...")
                 prefetch_sem = asyncio.Semaphore(20)
                 slot_info_pf = (
-                    self.opensea.get_wallet_slot_indices(wallets)
+                    self.opensea.get_wallet_slot_indices(wallets, preserve_existing=True)
                     if isinstance(self.opensea, OpenSeaClient)
                     else {w.address: (i, len(wallets)) for i, w in enumerate(wallets)}
                 )
@@ -581,7 +581,7 @@ class MintEngine:
 
             pipeline_sem = asyncio.Semaphore(25)
             t0_slot_info = (
-                self.opensea.get_wallet_slot_indices(wallets_needing_t0)
+                self.opensea.get_wallet_slot_indices(wallets_needing_t0, preserve_existing=True)
                 if isinstance(self.opensea, OpenSeaClient) and wallets_needing_t0
                 else {w.address: (i, len(wallets_needing_t0)) for i, w in enumerate(wallets_needing_t0)}
             )
