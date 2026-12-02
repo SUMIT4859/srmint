@@ -6,13 +6,14 @@ import asyncio
 import os
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
 
 from minter.chain import ChainClient
 from minter.client import CollectionInfo, DropStage, OpenSeaClient, WalletEligibility, get_eth_usd_rate
-from minter.config import AppConfig
+from minter.config import AppConfig, mask_proxy_url, parse_proxy_list
 from minter.constants import CHAINS, get_chain_info
 from minter.engine import MintEngine, WalletMintResult
 from minter.wallet import WalletAccount, WalletManager
@@ -22,15 +23,22 @@ class TelegramBot:
     def __init__(self, config: AppConfig, wallet_mgr: WalletManager) -> None:
         self.config = config
         self.wallets = wallet_mgr
+        rb_extra = (
+            config.get_extra_rpcs_for_chain(4663)
+            if hasattr(config, "get_extra_rpcs_for_chain")
+            and ("robinhood" in config.rpc_url.lower() or "chain.robinhood.com" in config.rpc_url.lower())
+            else list(getattr(config, "extra_broadcast_rpcs", []))
+        )
         self.chain = ChainClient(
             config.rpc_url,
             config.fallback_rpc_url,
             sequencer_url=config.robinhood_sequencer_url,
-            extra_rpcs=config.extra_broadcast_rpcs,
+            extra_rpcs=rb_extra,
         )
         self.opensea = OpenSeaClient(
             timeout_seconds=config.opensea_timeout_ms / 1000.0,
             api_key=getattr(config, "opensea_api_key", ""),
+            proxies=getattr(config, "opensea_proxies", []),
         )
         self.engine = MintEngine(self.config, self.chain, self.opensea)
 
@@ -140,20 +148,28 @@ class TelegramBot:
         except Exception:
             chain_text = f"Robinhood ({self.config.rpc_url})"
 
+        proxy_cnt = len(getattr(self.opensea, "proxies", []))
+        proxy_line = (
+            f"🛡️ <b>OpenSea Proxies:</b> {proxy_cnt} Proxy + Direct ({proxy_cnt + 1} IPs active)"
+            if proxy_cnt > 0
+            else "⚡ <b>OpenSea Mode:</b> Smart Wave (Direct IP — add /proxies for 10+ wallets)"
+        )
         text = (
             "<b>🌊 OpenSea High-Speed Multi-Wallet Minter</b>\n\n"
             f"⚡ <b>Status:</b> Ready\n"
             f"🔗 <b>Supported Chains:</b> Robinhood (4663), Ink (57073), Ethereum (1), Soneium (1868) & Elysium (99901)\n"
             f"⚡ <b>Default Route:</b> {chain_text}\n"
             f"💼 <b>Configured Wallets:</b> {wallet_count} wallet(s)\n"
+            f"{proxy_line}\n"
             f"🚀 <b>Lead Broadcast:</b> {self.config.broadcast_lead_ms} ms\n\n"
             "<b>Quick Commands:</b>\n"
             "• <code>/mint &lt;url_or_contract&gt;</code> - Inspect Drop (or paste URL/Contract directly)\n"
             "• <code>/mints</code> - View Active/Scheduled Drops\n"
             "• <code>/wallets</code> - Manage Wallets & Balances\n"
             "• <code>/addwallet &lt;private_key&gt;</code> - Add New Wallet\n"
+            "• <code>/proxies</code> / <code>/setproxies</code> - View & Configure OpenSea Proxies\n"
             "• <code>/balance</code> - Check All Wallet Balances\n"
-            "• <code>/doctor</code> - Run Connectivity & RPC Diagnostic\n"
+            "• <code>/doctor</code> - Run Connectivity, RPC & Proxy Diagnostic\n"
             "• <code>/cancel [all]</code> - Cancel Active Mint(s)"
         )
 
@@ -165,6 +181,9 @@ class TelegramBot:
                 ],
                 [
                     {"text": "🩺 Run Doctor", "callback_data": "menu_doctor"},
+                    {"text": "🛡️ OpenSea Proxies", "callback_data": "menu_proxies"},
+                ],
+                [
                     {"text": "⚙️ Settings", "callback_data": "menu_settings"},
                 ],
             ]
@@ -249,6 +268,8 @@ class TelegramBot:
 
         # Concurrently pre-fetch eligibility for all uncached wallets in parallel (populates all stages!)
         if not stage.is_public:
+            if isinstance(self.opensea, OpenSeaClient) and all_configured_wallets:
+                self.opensea.assign_wallet_proxies(all_configured_wallets)
             uncached = [w for w in all_configured_wallets if (stage.uuid, w.address) not in eligibility_cache or force_refresh_eligibility]
             if uncached:
                 async def fetch_one(w: WalletAccount):
@@ -750,14 +771,100 @@ class TelegramBot:
         }
         await self.send_message(chat_id, "\n".join(lines), reply_markup=keyboard)
 
+    async def handle_proxies_menu(self, chat_id: int) -> None:
+        proxies = list(getattr(self.opensea, "proxies", []))
+        w_count = self.wallets.count()
+        total_ips = len(proxies) + 1
+        lines = [
+            f"🛡️ <b>OpenSea Proxy Pool ({len(proxies)} Proxies + 1 Server Direct = {total_ips} IPs):</b>\n",
+            "• <b>Slot #0:</b> <code>Direct (Server IP)</code>",
+        ]
+        for idx, px in enumerate(proxies, start=1):
+            lines.append(f"• <b>Proxy #{idx}:</b> <code>{mask_proxy_url(px)}</code>")
+
+        per_ip = max(1, (w_count + total_ips - 1) // total_ips) if w_count > 0 else 0
+        lines.append("")
+        if proxies:
+            lines.append(f"📊 <b>Load Balance:</b> ~{per_ip} wallet(s) per IP (across {w_count} wallets)")
+        else:
+            lines.append("⚡ <b>Mode:</b> Smart Wave (No proxies set — Top 5 full speed, rest staggered)")
+
+        lines.append(
+            "\n<b>How to Update Proxies:</b>\n"
+            "Paste Webshare lines (<code>ip:port:user:pass</code>) or <code>http://user:pass@ip:port</code>:\n"
+            "<code>/setproxies\n208.66.76.85:6009:user:pass\n45.58.244.169:6582:user:pass</code>\n"
+            "• Use <code>/clearproxies</code> to remove all proxies."
+        )
+        keyboard = {
+            "inline_keyboard": [
+                [{"text": "🩺 Test All Proxies Now", "callback_data": "menu_doctor"}],
+            ]
+        }
+        await self.send_message(chat_id, "\n".join(lines), reply_markup=keyboard)
+
+    async def handle_set_proxies(self, chat_id: int, msg_id: int, raw_arg: str) -> None:
+        await self.delete_message(chat_id, msg_id)
+        parsed = parse_proxy_list(raw_arg)
+        if not parsed:
+            await self.send_message(
+                chat_id,
+                "⚠️ <b>No valid proxies detected!</b>\n\n"
+                "Send your proxies right after <code>/setproxies</code> (1 per line or comma-separated):\n"
+                "<code>/setproxies\n208.66.76.85:6009:user:pass\n45.58.244.169:6582:user:pass</code>\n\n"
+                "<i>Supports both Webshare <code>ip:port:user:pass</code> and <code>http://user:pass@ip:port</code>.</i>",
+            )
+            return
+
+        proxies_path = Path(self.config.proxies_file)
+        proxies_path.write_text("\n".join(parsed) + "\n", encoding="utf-8")
+        self.config.opensea_proxies = list(parsed)
+        cfg_path = getattr(self.config, "_config_path", "config.json")
+        if Path(cfg_path).exists():
+            self.config.save(cfg_path)
+        await self.opensea.set_proxies(parsed)
+
+        wait_id = await self.send_message(
+            chat_id,
+            f"🔄 <b>Saved {len(parsed)} proxy(s) live!</b> Testing OpenSea speed...\n"
+            "<i>(Your message with credentials was auto-deleted for security.)</i>",
+        )
+        results = await self.opensea.test_proxies_opensea(parsed)
+        lines = [f"🛡️ <b>OpenSea Proxy Pool Active ({len(parsed)} Proxies + Direct):</b>\n"]
+        ok_count = 0
+        for res in results:
+            if res["ok"]:
+                ok_count += 1
+                lines.append(f"✅ <code>{res['label']}</code> — <b>{res['warm_ms']}ms</b> (cold: {res['cold_ms']}ms)")
+            else:
+                lines.append(f"❌ <code>{res['label']}</code> — <i>{res['error']}</i>")
+        lines.append(f"\n📊 <b>Healthy IPs:</b> {ok_count}/{len(results)}")
+        if wait_id:
+            await self.edit_message(chat_id, wait_id, "\n".join(lines))
+        else:
+            await self.send_message(chat_id, "\n".join(lines))
+
+    async def handle_clear_proxies(self, chat_id: int) -> None:
+        proxies_path = Path(self.config.proxies_file)
+        if proxies_path.exists():
+            proxies_path.write_text("", encoding="utf-8")
+        self.config.opensea_proxies = []
+        cfg_path = getattr(self.config, "_config_path", "config.json")
+        if Path(cfg_path).exists():
+            self.config.save(cfg_path)
+        await self.opensea.set_proxies([])
+        await self.send_message(
+            chat_id,
+            "🗑️ <b>All OpenSea proxies cleared!</b> Bot switched to Smart Wave (Direct IP) mode.",
+        )
+
     async def handle_doctor(self, chat_id: int) -> None:
-        msg_id = await self.send_message(chat_id, "🩺 <b>Running diagnostic check...</b>")
+        msg_id = await self.send_message(chat_id, "🩺 <b>Running diagnostic check (RPCs + OpenSea + Proxies)...</b>")
         if not msg_id:
             return
 
         report = ["<b>🩺 Diagnostics Report:</b>\n"]
 
-        # 1. Robinhood RPC Check
+        # 1. Robinhood RPC + Multi-RPC Shotgun Endpoint Check
         t0 = time.time()
         try:
             chain_id = await self.chain.get_chain_id()
@@ -767,10 +874,33 @@ class TelegramBot:
             chain_info = get_chain_info(chain_id)
             skew = abs(int(time.time()) - block_ts)
             report.append(
-                f"✅ <b>Robinhood RPC:</b> {chain_info['name']} (ID: {chain_id})\n"
-                f"   Latency: <b>{rpc_ms} ms</b> | Latest Block: #{block_num}\n"
-                f"   Clock Skew: ~{skew}s\n"
+                f"✅ <b>Robinhood Primary:</b> {chain_info['name']} (ID: {chain_id})\n"
+                f"   Latency: <b>{rpc_ms} ms</b> | Block: #{block_num} | Skew: ~{skew}s"
             )
+            extra_endpoints = (
+                self.chain.get_all_rpc_endpoints()
+                if hasattr(self.chain, "get_all_rpc_endpoints")
+                else []
+            )
+            if len(extra_endpoints) > 1:
+                async def probe_rpc(u: str) -> str:
+                    tp = time.time()
+                    try:
+                        cl = await self.chain.get_client()
+                        rp = await cl.post(u, json={"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []}, headers={"Content-Type": "application/json"})
+                        dt = int((time.time() - tp) * 1000)
+                        host = u.split("//", 1)[-1].split("/", 1)[0]
+                        if rp.status_code == 200 and rp.json().get("result"):
+                            return f"   • ✅ <code>{host}</code>: <b>{dt}ms</b>"
+                        return f"   • ⚠️ <code>{host}</code>: HTTP {rp.status_code}"
+                    except Exception as ex:
+                        host = u.split("//", 1)[-1].split("/", 1)[0]
+                        return f"   • ❌ <code>{host}</code>: {type(ex).__name__}"
+
+                ep_lines = await asyncio.gather(*[probe_rpc(u) for u in extra_endpoints])
+                report.append("\n".join(ep_lines) + "\n")
+            else:
+                report.append("")
         except Exception as e:
             report.append(f"❌ <b>Robinhood RPC Error:</b> {e}\n")
 
@@ -830,32 +960,35 @@ class TelegramBot:
         except Exception as e:
             report.append(f"❌ <b>Elysium RPC Error:</b> {e}\n")
 
-        # 6. OpenSea Connection Check
-        t1 = time.time()
+        # 6. OpenSea & Proxy Pool Health Check
         try:
-            client = await self.opensea.get_client()
-            resp = await client.post(
-                "https://gql.opensea.io/graphql",
-                json={
-                    "operationName": "DoctorCheck",
-                    "query": "query DoctorCheck { __typename }",
-                    "variables": {},
-                },
-                headers={
-                    "accept": "application/json",
-                    "x-app-id": "os2-web",
-                    "origin": "https://opensea.io",
-                },
-            )
-            os_ms = int((time.time() - t1) * 1000)
-            if resp.status_code == 200:
-                report.append(f"✅ <b>OpenSea GraphQL Connected:</b> {os_ms} ms\n")
+            if hasattr(self.opensea, "test_proxies_opensea"):
+                px_results = await self.opensea.test_proxies_opensea()
+                ok_cnt = sum(1 for r in px_results if r["ok"])
+                report.append(f"🛡️ <b>OpenSea & Proxies ({ok_cnt}/{len(px_results)} Healthy):</b>")
+                for res in px_results:
+                    if res["ok"]:
+                        report.append(f"   • ✅ <code>{res['label']}</code>: <b>{res['warm_ms']}ms</b> (cold: {res['cold_ms']}ms)")
+                    else:
+                        report.append(f"   • ❌ <code>{res['label']}</code>: <i>{res['error']}</i>")
+                report.append("")
             else:
-                report.append(f"⚠️ <b>OpenSea Status:</b> HTTP {resp.status_code}\n")
+                t1 = time.time()
+                client = await self.opensea.get_client()
+                resp = await client.post(
+                    "https://gql.opensea.io/graphql",
+                    json={"operationName": "DoctorCheck", "query": "query DoctorCheck { __typename }", "variables": {}},
+                    headers={"accept": "application/json", "x-app-id": "os2-web", "origin": "https://opensea.io"},
+                )
+                os_ms = int((time.time() - t1) * 1000)
+                if resp.status_code == 200:
+                    report.append(f"✅ <b>OpenSea GraphQL Connected:</b> {os_ms} ms\n")
+                else:
+                    report.append(f"⚠️ <b>OpenSea Status:</b> HTTP {resp.status_code}\n")
         except Exception as e:
             report.append(f"❌ <b>OpenSea Error:</b> {e}\n")
 
-        # 5. Wallets Check
+        # 7. Wallets Check
         w_count = self.wallets.count()
         report.append(f"💼 <b>Wallets Loaded:</b> {w_count} wallet(s)")
 
@@ -869,9 +1002,15 @@ class TelegramBot:
         except Exception:
             network_name = f"Custom ({self.config.rpc_url})"
 
+        extra_cnt = len(self.chain.get_all_rpc_endpoints()) if hasattr(self.chain, "get_all_rpc_endpoints") else 1
+        px_cnt = len(getattr(self.opensea, "proxies", []))
+        px_summary = f"{px_cnt} proxy(s) + Direct ({px_cnt + 1} IPs)" if px_cnt > 0 else "None (Smart Wave Direct)"
+
         text = (
             "<b>⚙️ Current Bot Settings:</b>\n\n"
             f"• <b>Robinhood RPC:</b> <code>{self.config.rpc_url}</code>\n"
+            f"• <b>Broadcast Shotgun Pool:</b> {extra_cnt} active RPC endpoint(s)\n"
+            f"• <b>OpenSea Proxy Pool:</b> {px_summary}\n"
             f"• <b>Ink RPC:</b> <code>{self.config.ink_rpc_url}</code>\n"
             f"• <b>Ethereum RPC:</b> <code>{self.config.eth_rpc_url}</code>\n"
             f"• <b>Soneium RPC:</b> <code>{self.config.soneium_rpc_url}</code>\n"
@@ -909,6 +1048,8 @@ class TelegramBot:
             await self.handle_wallets_menu(chat_id)
         elif data == "menu_doctor":
             await self.handle_doctor(chat_id)
+        elif data == "menu_proxies":
+            await self.handle_proxies_menu(chat_id)
         elif data == "menu_settings":
             await self.handle_settings(chat_id)
         elif data.startswith("stage_"):
@@ -1195,6 +1336,16 @@ class TelegramBot:
 
         elif text == "/balance":
             await self.handle_wallets_menu(chat_id)
+
+        elif text == "/proxies":
+            await self.handle_proxies_menu(chat_id)
+
+        elif text.startswith("/setproxies"):
+            raw_arg = text[len("/setproxies"):].strip()
+            await self.handle_set_proxies(chat_id, msg_id, raw_arg)
+
+        elif text == "/clearproxies":
+            await self.handle_clear_proxies(chat_id)
 
         elif text == "/doctor":
             await self.handle_doctor(chat_id)

@@ -2114,7 +2114,220 @@ def test_shotgun_multi_rpc_and_revert_decode():
     asyncio.run(run_test())
 
 
+def test_proxy_parsing_and_extra_chain_rpcs():
+    """Verify Webshare ip:port:user:pass parsing, masking, proxies.txt loading, and Robinhood default extra RPCs."""
+    from minter.config import AppConfig, mask_proxy_url, normalize_proxy_url, parse_proxy_list
+
+    assert normalize_proxy_url("208.66.76.85:6009:user1:pass1") == "http://user1:pass1@208.66.76.85:6009"
+    assert normalize_proxy_url("http://u:p@1.2.3.4:8080") == "http://u:p@1.2.3.4:8080"
+    assert normalize_proxy_url("u:p@1.2.3.4:8080") == "http://u:p@1.2.3.4:8080"
+    assert normalize_proxy_url("1.2.3.4:8080") == "http://1.2.3.4:8080"
+    assert normalize_proxy_url("# comment line") == ""
+    assert normalize_proxy_url("not_a_proxy") == ""
+
+    parsed = parse_proxy_list(
+        "208.66.76.85:6009:user1:secretpass\n45.58.244.169:6582:user1:secretpass,208.66.76.85:6009:user1:secretpass"
+    )
+    assert len(parsed) == 2
+    assert mask_proxy_url(parsed[0]) == "http://208.66.76.85:6009"
+    assert "user1" not in mask_proxy_url(parsed[0]) and "secretpass" not in mask_proxy_url(parsed[0])
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        (tmp / "proxies.txt").write_text("10.0.0.1:8000:a:b\nhttp://c:d@10.0.0.2:8001\n", encoding="utf-8")
+        old_env = os.environ.pop("OPENSEA_PROXIES", None)
+        try:
+            cfg = AppConfig.load(str(tmp / "config.json"))
+            assert len(cfg.opensea_proxies) == 2
+            assert cfg.opensea_proxies[0] == "http://a:b@10.0.0.1:8000"
+        finally:
+            if old_env is not None:
+                os.environ["OPENSEA_PROXIES"] = old_env
+
+    # Chain-scoped extra RPCs: Robinhood gets dRPC + PublicNode, Ethereum stays clean
+    cfg2 = AppConfig()
+    rb_extra = cfg2.get_extra_rpcs_for_chain(4663)
+    assert "https://robinhood.drpc.org" in rb_extra
+    assert "https://robinhood-rpc.publicnode.com" in rb_extra
+    eth_extra = cfg2.get_extra_rpcs_for_chain(1)
+    assert "https://robinhood.drpc.org" not in eth_extra
+
+
+def test_multi_proxy_routing_and_403_fallback():
+    """Verify wallets distribute across 1 Direct + N Proxies, disable hedging on crowded IPs, and fallback on 403."""
+    from minter.client import CollectionInfo, DropStage, OpenSeaClient
+    from minter.wallet import WalletAccount
+
+    proxies = [f"http://u:p@10.0.0.{i}:800{i}" for i in range(1, 6)]
+    os_client = OpenSeaClient(proxies=proxies)
+    wallets = [WalletAccount("0x" + f"{i:064x}", label=f"W{i}") for i in range(1, 16)]
+
+    async def run_test():
+        slot_info = os_client.get_wallet_slot_indices(wallets)
+        assert len(slot_info) == 15
+        # 5 proxies + 1 direct = 6 slots -> max 3 wallets per IP across 15 wallets!
+        max_per_ip = max(total for _, total in slot_info.values())
+        assert max_per_ip <= 3, f"Expected <=3 wallets/IP, got {max_per_ip}"
+
+        # Simulate proxy 403 on W2 -> auto-fallback to Direct IP and succeed on retry
+        w2 = wallets[1]
+        assert os_client.get_wallet_proxy(w2.address) == proxies[0]
+        coll = CollectionInfo(
+            name="ProxyTest", slug="proxy-test", contract_address="0x" + "1" * 40,
+            image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=10, max_supply=100, stages=[],
+        )
+        stage = DropStage(
+            uuid="s1", label="Allowlist", stage_type="SIGNED_PRESALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=int(time.time()) - 5, end_timestamp=int(time.time()) + 100,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+
+        # Mock proxy client returning 403, then direct client returning MintAction
+        proxy_http = AsyncMock()
+        proxy_http.is_closed = False
+        r403 = MagicMock()
+        r403.status_code = 403
+        r403.headers = {}
+        proxy_http.post = AsyncMock(return_value=r403)
+        os_client._wallet_clients[w2.address.lower()] = proxy_http
+
+        direct_http = AsyncMock()
+        direct_http.is_closed = False
+        r200 = MagicMock()
+        r200.status_code = 200
+        r200.headers = {}
+        r200.json = lambda: {
+            "data": {
+                "swap": {
+                    "actions": [{
+                        "transactionSubmissionData": {
+                            "to": "0x" + "2" * 40,
+                            "data": "0xdeadbeef",
+                            "value": "0",
+                        }
+                    }],
+                    "errors": [],
+                }
+            }
+        }
+        direct_http.post = AsyncMock(return_value=r200)
+
+        orig_get_wc = os_client.get_wallet_client
+        async def patched_get_wc(addr: str):
+            if os_client._wallet_proxy_map.get(addr.lower()) is None:
+                return direct_http
+            return await orig_get_wc(addr)
+        os_client.get_wallet_client = patched_get_wc
+
+        act = await os_client.get_mint_action_hot(coll, w2, 1, stage, max_attempts=3)
+        assert act.calldata == b"\xde\xad\xbe\xef"
+        assert os_client._wallet_proxy_map[w2.address.lower()] is None
+        assert os_client._proxy_cooloff.get(proxies[0], 0.0) > time.time()
+
+    asyncio.run(run_test())
+
+
+def test_single_t10_probe_smart_wave_and_telegram_proxies():
+    """Verify scheduled T-10s probes only Wallet #1, Smart Wave triggers when >4 wallets/IP, and /setproxies works."""
+    from bot import TelegramBot
+    from minter.chain import GasFees
+    from minter.client import CollectionInfo, DropStage, MintAction, OpenSeaClient
+    from minter.engine import MintEngine, NonceTracker
+    from minter.wallet import WalletAccount, WalletManager
+
+    NonceTracker.reset()
+
+    async def run_test():
+        cfg = AppConfig()
+        cfg.broadcast_lead_ms = 0
+        os_client = OpenSeaClient()  # 0 proxies -> 1 Direct IP -> Smart Wave for 8 wallets!
+        wallets = [WalletAccount("0x" + f"{i:064x}", label=f"W{i}") for i in range(1, 9)]
+
+        coll = CollectionInfo(
+            name="WaveDrop", slug="wave-drop", contract_address="0x" + "3" * 40,
+            image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=10, max_supply=100, stages=[],
+        )
+        start_ts = int(time.time()) + 1
+        stage = DropStage(
+            uuid="s1", label="Allowlist", stage_type="SIGNED_PRESALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=start_ts, end_timestamp=start_ts + 200,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+
+        mock_chain = MagicMock()
+        mock_chain.rpc_url = "https://rpc.robinhood.org"
+        mock_chain.fallback_rpc_url = ""
+        mock_chain.timeout_seconds = 5.0
+        mock_chain.get_chain_id = AsyncMock(return_value=4663)
+        mock_chain.get_balances_batch = AsyncMock(return_value={w.address: int(1e18) for w in wallets})
+        mock_chain.get_nonces_batch = AsyncMock(return_value={w.address: 0 for w in wallets})
+        mock_chain.get_gas_fees = AsyncMock(return_value=GasFees(20_000_000, 2_000_000, 27_000_000))
+        mock_chain.broadcast_raw_transaction = AsyncMock(return_value="0x" + "f" * 64)
+        mock_chain.wait_for_receipt = AsyncMock(return_value=MagicMock(status=1, gas_used=120000))
+
+        t10_probes = []
+        t0_hedging_flags = []
+        t0_timestamps = {}
+
+        async def mock_hot(c, w, qty, stg, **kwargs):
+            if kwargs.get("single_attempt"):
+                t10_probes.append((w.label, kwargs.get("skip_rest")))
+                raise RuntimeError("Waiting for OpenSea stage activation...")
+            t0_hedging_flags.append(kwargs.get("allow_hedging"))
+            t0_timestamps[w.label] = time.time()
+            return MintAction(target="0x" + "4" * 40, value=0, calldata=b"\xab\xcd")
+
+        os_client.authenticate_all_wallets = AsyncMock()
+        os_client.get_mint_action_hot = mock_hot
+
+        engine = MintEngine(cfg, mock_chain, os_client)
+        results = await engine.execute_mint(coll, stage, wallets, quantity_per_wallet=1)
+        assert all(r.status == "SUCCESS" for r in results)
+        # Only W1 probed at T-10s with skip_rest=True!
+        assert len(t10_probes) == 1 and t10_probes[0] == ("W1", True), f"Expected single W1 probe, got {t10_probes}"
+        # Hedging disabled for all 8 wallets on crowded single IP!
+        assert all(f is False for f in t0_hedging_flags)
+        # Wave 2 (W6-W8) staggered slightly after Wave 1 (W1-W5)
+        assert t0_timestamps["W6"] >= t0_timestamps["W1"] + 0.04
+
+        # Verify Telegram /setproxies & /clearproxies commands
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bcfg = AppConfig()
+            bcfg.telegram_bot_token = "fake:tok"
+            bcfg.proxies_file = str(tmp / "proxies.txt")
+            bcfg._config_path = str(tmp / "config.json")
+            wm = WalletManager(str(tmp / "wallets.json"))
+            bot = TelegramBot(bcfg, wm)
+            bot.delete_message = AsyncMock()
+            bot.send_message = AsyncMock(return_value=99)
+            bot.edit_message = AsyncMock()
+            bot.opensea.test_proxies_opensea = AsyncMock(return_value=[
+                {"label": "Direct (Server IP)", "ok": True, "cold_ms": 50, "warm_ms": 20, "error": ""},
+                {"label": "http://1.2.3.4:8000", "ok": True, "cold_ms": 80, "warm_ms": 30, "error": ""},
+                {"label": "http://5.6.7.8:8001", "ok": True, "cold_ms": 90, "warm_ms": 35, "error": ""},
+            ])
+
+            await bot.handle_message({
+                "chat": {"id": 123},
+                "message_id": 50,
+                "text": "/setproxies\n1.2.3.4:8000:u1:p1\n5.6.7.8:8001:u2:p2",
+            })
+            bot.delete_message.assert_awaited_once_with(123, 50)
+            assert len(bot.opensea.proxies) == 2
+            assert Path(bcfg.proxies_file).exists()
+            assert "http://u1:p1@1.2.3.4:8000" in Path(bcfg.proxies_file).read_text(encoding="utf-8")
+
+            await bot.handle_message({"chat": {"id": 123}, "message_id": 51, "text": "/clearproxies"})
+            assert bot.opensea.proxies == []
+
+    asyncio.run(run_test())
+
+
 if __name__ == "__main__":
+    test_proxy_parsing_and_extra_chain_rpcs()
+    test_multi_proxy_routing_and_403_fallback()
+    test_single_t10_probe_smart_wave_and_telegram_proxies()
     test_shotgun_multi_rpc_and_revert_decode()
     test_custom_gas_war_mode()
     test_hybrid_rest_and_gql_mint_race()

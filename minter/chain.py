@@ -47,12 +47,37 @@ class ChainClient:
 
     async def get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
+            # HTTP/1.1 parallel connection pool avoids single-socket head-of-line blocking across 15-20 wallets
             self._client = httpx.AsyncClient(
                 timeout=self.timeout_seconds,
-                limits=httpx.Limits(max_connections=100, max_keepalive_connections=100, keepalive_expiry=60.0),
-                http2=True,
+                limits=httpx.Limits(max_connections=150, max_keepalive_connections=150, keepalive_expiry=60.0),
+                http2=False,
             )
         return self._client
+
+    def get_all_rpc_endpoints(self) -> list[str]:
+        endpoints: list[str] = []
+        for u in [self.rpc_url, self.fallback_rpc_url] + self.extra_rpcs:
+            if u and u not in endpoints:
+                endpoints.append(u)
+        return endpoints
+
+    async def warmup_all_rpcs(self) -> None:
+        """Pre-warm TLS/TCP sockets on Primary, Fallback, and all Extra RPCs concurrently."""
+        endpoints = self.get_all_rpc_endpoints()
+        client = await self.get_client()
+
+        async def _ping(u: str) -> None:
+            try:
+                await client.post(
+                    u,
+                    json={"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []},
+                    headers={"Content-Type": "application/json"},
+                )
+            except Exception:
+                pass
+
+        await asyncio.gather(*[_ping(u) for u in endpoints], return_exceptions=True)
 
     async def close(self) -> None:
         if self._client and not self._client.is_closed:
@@ -286,10 +311,7 @@ class ChainClient:
         hex_data = f"0x{raw_tx.hex()}"
 
         # Race primary RPC, fallback RPC, and any configured extra RPCs in parallel (Multi-RPC Shotgun Broadcast).
-        endpoints = []
-        for u in [self.rpc_url, self.fallback_rpc_url] + self.extra_rpcs:
-            if u and u not in endpoints:
-                endpoints.append(u)
+        endpoints = self.get_all_rpc_endpoints()
 
         if len(endpoints) > 1:
             async def send_to(endpoint_url: str) -> str:

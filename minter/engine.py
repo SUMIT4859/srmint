@@ -161,6 +161,11 @@ class MintEngine:
             configured_chain_id = 0
 
         chain_id = collection.chain_id
+        chain_extra_rpcs = (
+            self.config.get_extra_rpcs_for_chain(chain_id)
+            if hasattr(self.config, "get_extra_rpcs_for_chain")
+            else list(getattr(self.config, "extra_broadcast_rpcs", []))
+        )
         if configured_chain_id != chain_id:
             chain_info = get_chain_info(chain_id)
             target_rpc, target_fallback = self.config.get_rpc_for_chain(chain_id)
@@ -176,9 +181,13 @@ class MintEngine:
                     fallback_rpc_url=target_fallback,
                     sequencer_url=self.chain.sequencer_url,
                     timeout_seconds=self.chain.timeout_seconds,
-                    extra_rpcs=self.config.extra_broadcast_rpcs,
+                    extra_rpcs=chain_extra_rpcs,
                 )
                 should_close_active_chain = True
+        elif isinstance(active_chain, ChainClient) and chain_extra_rpcs:
+            for extra_u in chain_extra_rpcs:
+                if extra_u and extra_u not in active_chain.extra_rpcs:
+                    active_chain.extra_rpcs.append(extra_u)
 
         is_public = stage.is_public
         now = int(time.time())
@@ -356,14 +365,22 @@ class MintEngine:
                             r.explorer_url = get_tx_explorer_url(chain_id, tx_hash)
 
             else:
-                # Private/Allowlist: zero-spam single-attempt pre-fetch
+                # Private/Allowlist: zero-spam advance calldata probe
                 await notify("📡 T-10s: Checking for advance allowlist calldata (single attempt)...")
-                prefetch_sem = asyncio.Semaphore(15)
+                prefetch_sem = asyncio.Semaphore(20)
+                slot_info_pf = (
+                    self.opensea.get_wallet_slot_indices(wallets)
+                    if isinstance(self.opensea, OpenSeaClient)
+                    else {w.address: (i, len(wallets)) for i, w in enumerate(wallets)}
+                )
 
-                async def prefetch_check(idx: int, w: WalletAccount):
+                async def prefetch_check(w: WalletAccount):
                     w_qty = wallet_quantities.get(w.address, quantity_per_wallet)
-                    await asyncio.sleep(idx * 0.005)
+                    s_idx, s_total = slot_info_pf.get(w.address, (0, 1))
+                    if s_total > 4 and s_idx >= 5:
+                        await asyncio.sleep(0.06 * (s_idx // 5))
                     async with prefetch_sem:
+                        extra_kw = {"skip_rest": True} if isinstance(self.opensea, OpenSeaClient) else {}
                         return await self.opensea.get_mint_action_hot(
                             collection,
                             w,
@@ -371,10 +388,30 @@ class MintEngine:
                             stage,
                             max_attempts=1,
                             single_attempt=True,
+                            **extra_kw,
                         )
 
-                prefetch_tasks = [prefetch_check(i, w) for i, w in enumerate(wallets)]
-                prefetch_results = await asyncio.gather(*prefetch_tasks, return_exceptions=True)
+                prefetch_results: list[Any] = []
+                if target_start_ts > time.time() and len(wallets) > 1:
+                    # Scheduled future drop: probe ONLY Wallet #1 first so T-10s never wastes multi-wallet quota!
+                    try:
+                        probe_res = await prefetch_check(wallets[0])
+                    except Exception as probe_ex:
+                        probe_res = probe_ex
+
+                    if isinstance(probe_res, MintAction):
+                        rem_results = await asyncio.gather(
+                            *[prefetch_check(w) for w in wallets[1:]],
+                            return_exceptions=True,
+                        )
+                        prefetch_results = [probe_res] + list(rem_results)
+                    else:
+                        prefetch_results = [probe_res] + [
+                            RuntimeError("Waiting for T-0 stage activation") for _ in wallets[1:]
+                        ]
+                else:
+                    prefetch_tasks = [prefetch_check(w) for w in wallets]
+                    prefetch_results = await asyncio.gather(*prefetch_tasks, return_exceptions=True)
 
                 prefetched_actions: dict[str, MintAction] = {}
                 for w, act_res in zip(wallets, prefetch_results):
@@ -467,33 +504,36 @@ class MintEngine:
                 needs_os_at_t0 = len(wallets_needing_t0) > 0
                 cfg_lead = max(0.0, self.config.broadcast_lead_ms / 1000.0)
                 if needs_os_at_t0:
-                    # OpenSea unlocks allowlist calldata at T-0; 12ms lead starts network in-flight at exact boundary
-                    lead_seconds = min(cfg_lead, 0.012)
+                    # OpenSea unlocks allowlist calldata at T-0; 5ms lead avoids premature DropStageNotStarted errors
+                    lead_seconds = min(cfg_lead, 0.005)
                 else:
                     # Direct SeaDrop / pre-signed: small 30ms lead beats T-0 without landing in a T-1s block
                     lead_seconds = min(cfg_lead, 0.030)
                 target_broadcast_time = target_start_ts - lead_seconds
 
                 rem = target_broadcast_time - time.time()
-                # Pulse warm RPC + OpenSea HTTP/2 sockets once at T-2.5s so TLS/TCP streams stay hot (120s keepalive)
-                # while leaving >2s before T-0 so OpenSea's per-second rate-limit window is 100% fresh!
+                # Pulse warm ALL RPCs + OpenSea sockets once at T-2.5s so TLS/TCP streams stay hot (120s keepalive)
+                # while leaving >2s before T-0 so OpenSea's rate-limit window is 100% fresh!
                 if rem > 2.8:
                     await asyncio.sleep(rem - 2.5)
                     try:
                         os_cl = await self.opensea.get_client()
                         w_clients = [await self.opensea.get_wallet_client(w.address) for w in wallets]
                         warm_coros = [
-                            active_chain.rpc_request("eth_blockNumber", []),
                             os_cl.post(
                                 GRAPHQL_URL,
                                 json={"query": "query KeepWarm { __typename }", "variables": {}},
                                 headers=self.opensea._get_headers(slug=collection.slug),
                             ),
                         ]
+                        if hasattr(active_chain, "warmup_all_rpcs"):
+                            warm_coros.append(active_chain.warmup_all_rpcs())
+                        else:
+                            warm_coros.append(active_chain.rpc_request("eth_blockNumber", []))
+                            if active_chain.fallback_rpc_url and active_chain.fallback_rpc_url != active_chain.rpc_url:
+                                warm_coros.append(active_chain.rpc_request("eth_blockNumber", [], use_fallback=True))
                         if isinstance(self.opensea, OpenSeaClient) and self.opensea.api_key:
                             warm_coros.append(self.opensea.warmup_rest())
-                        if active_chain.fallback_rpc_url and active_chain.fallback_rpc_url != active_chain.rpc_url:
-                            warm_coros.append(active_chain.rpc_request("eth_blockNumber", [], use_fallback=True))
                         for w, w_cl in zip(wallets, w_clients):
                             warm_coros.append(w_cl.post(
                                 GRAPHQL_URL,
@@ -539,15 +579,32 @@ class MintEngine:
                     r.status = "FAILED"
                     r.error_message = f"Broadcast failed: {ex}"
 
-            pipeline_sem = asyncio.Semaphore(15)
+            pipeline_sem = asyncio.Semaphore(25)
+            t0_slot_info = (
+                self.opensea.get_wallet_slot_indices(wallets_needing_t0)
+                if isinstance(self.opensea, OpenSeaClient) and wallets_needing_t0
+                else {w.address: (i, len(wallets_needing_t0)) for i, w in enumerate(wallets_needing_t0)}
+            )
 
             async def pipeline_wallet(idx: int, w: WalletAccount) -> None:
                 r = next(res for res in results if res.wallet.address == w.address)
                 w_qty = wallet_quantities.get(w.address, quantity_per_wallet)
 
+                s_idx, s_total = t0_slot_info.get(w.address, (0, 1))
+                # Smart Wave pacing ONLY when >4 wallets share the same IP (e.g. without proxies);
+                # with 5 proxies + Direct IP covering <=4 wallets/IP, all fire at exact 0ms!
+                if s_total > 4 and s_idx >= 5:
+                    wave_num = s_idx // 5
+                    await asyncio.sleep(0.06 * wave_num)
+
                 t_call_start = time.time()
                 async with pipeline_sem:
                     try:
+                        os_extra = (
+                            {"allow_hedging": (s_total <= 2)}
+                            if isinstance(self.opensea, OpenSeaClient)
+                            else {}
+                        )
                         act = await self.opensea.get_mint_action_hot(
                             collection,
                             w,
@@ -555,6 +612,7 @@ class MintEngine:
                             stage,
                             max_attempts=self.config.max_retry_attempts,
                             retry_interval_ms=10,
+                            **os_extra,
                         )
                         r.calldata_time_ms = int((time.time() - t_call_start) * 1000)
                         actual_qty = act.quantity
@@ -632,9 +690,9 @@ class MintEngine:
             if broadcasted:
                 max_bcast_ms = max((r.broadcast_time_ms for r in broadcasted), default=0)
                 max_calldata_ms = max((r.calldata_time_ms for r in broadcasted), default=0)
+                max_dispatch_ms = max((r.calldata_time_ms + r.broadcast_time_ms for r in broadcasted), default=0)
                 if max_calldata_ms > 0:
-                    total_dispatch_ms = max_calldata_ms + max_bcast_ms
-                    summary_time = f"<b>{total_dispatch_ms} ms</b> (OpenSea: {max_calldata_ms}ms | RPC: {max_bcast_ms}ms)"
+                    summary_time = f"<b>{max_dispatch_ms} ms</b> (Peak OS: {max_calldata_ms}ms | Peak RPC: {max_bcast_ms}ms)"
                 else:
                     summary_time = f"<b>{max_bcast_ms} ms</b> (RPC: {max_bcast_ms}ms)"
                 asyncio.create_task(

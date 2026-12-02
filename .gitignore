@@ -10,5 +10,6 @@ __pycache__/
 
 config.json
 wallets.json
+proxies.txt
 
 *.log

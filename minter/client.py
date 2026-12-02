@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 import httpx
 from eth_utils.address import is_address, to_checksum_address
 
+from .config import mask_proxy_url, parse_proxy_list
 from .constants import (
     APP_ID,
     GET_PUBLIC_DROP_SELECTOR,
@@ -250,11 +251,21 @@ async def get_eth_usd_rate() -> float:
 
 
 class OpenSeaClient:
-    def __init__(self, timeout_seconds: float = 10.0, api_key: str = "") -> None:
+    def __init__(
+        self,
+        timeout_seconds: float = 10.0,
+        api_key: str = "",
+        proxies: list[str] | None = None,
+    ) -> None:
         self.timeout_seconds = timeout_seconds
         self.api_key = api_key
+        self.proxies: list[str] = parse_proxy_list(proxies)
+        self._ip_slots: list[str | None] = [None] + list(self.proxies)
+        self._wallet_proxy_map: dict[str, str | None] = {}
+        self._proxy_cooloff: dict[str, float] = {}
         self._client: httpx.AsyncClient | None = None
         self._rest_client: httpx.AsyncClient | None = None
+        self._rest_clients: dict[str | None, httpx.AsyncClient] = {}
         self._rest_rate_limited_until: float = 0.0
         self._wallet_clients: dict[str, httpx.AsyncClient] = {}  # address -> isolated httpx.AsyncClient
         self._wallet_sessions: dict[str, dict[str, str]] = {}  # address -> cookies/headers
@@ -263,6 +274,102 @@ class OpenSeaClient:
         self._heartbeat_tasks: dict[str, asyncio.Task] = {}  # slug -> heartbeat task
         self._authenticated_wallets: set[str] = set()  # address -> authenticated
         self._wallet_stage_elig_cache: dict[tuple[str, str], dict[str, WalletEligibility]] = {}
+
+    def _active_ip_slots(self) -> list[str | None]:
+        now = time.time()
+        healthy = [p for p in self.proxies if now >= self._proxy_cooloff.get(p, 0.0)]
+        return [None] + healthy
+
+    async def set_proxies(self, proxies: list[str]) -> None:
+        """Hot-reload OpenSea proxy pool and reset wallet HTTP clients safely."""
+        self.proxies = parse_proxy_list(proxies)
+        self._ip_slots = [None] + list(self.proxies)
+        self._wallet_proxy_map.clear()
+        self._proxy_cooloff.clear()
+        self._authenticated_wallets.clear()
+        self._wallet_tokens.clear()
+        self._wallet_stage_elig_cache.clear()
+        for cl in list(self._wallet_clients.values()):
+            if cl and not cl.is_closed:
+                await cl.aclose()
+        self._wallet_clients.clear()
+        for rcl in list(self._rest_clients.values()):
+            if rcl and not rcl.is_closed:
+                await rcl.aclose()
+        self._rest_clients.clear()
+
+    def assign_wallet_proxies(self, wallets: list[WalletAccount]) -> dict[str, str | None]:
+        """Distribute wallets evenly across Direct + healthy proxy IP slots (max ~3-4/IP)."""
+        slots = self._active_ip_slots()
+        assigned: dict[str, str | None] = {}
+        for idx, w in enumerate(wallets):
+            addr = w.address.lower()
+            target_slot = slots[idx % len(slots)]
+            prev_slot = self._wallet_proxy_map.get(addr, target_slot)
+            # Keep existing valid slot if it's still active and wasn't pushed to wrong pool,
+            # otherwise rebind cleanly so slots stay evenly balanced.
+            if addr not in self._wallet_proxy_map or prev_slot not in slots:
+                self._wallet_proxy_map[addr] = target_slot
+                old_cl = self._wallet_clients.pop(addr, None)
+                if old_cl and not old_cl.is_closed:
+                    try:
+                        asyncio.get_running_loop().create_task(old_cl.aclose())
+                    except RuntimeError:
+                        pass
+            else:
+                self._wallet_proxy_map[addr] = target_slot
+                if prev_slot != target_slot:
+                    old_cl = self._wallet_clients.pop(addr, None)
+                    if old_cl and not old_cl.is_closed:
+                        try:
+                            asyncio.get_running_loop().create_task(old_cl.aclose())
+                        except RuntimeError:
+                            pass
+            assigned[addr] = self._wallet_proxy_map[addr]
+        return assigned
+
+    def get_wallet_proxy(self, wallet_address: str) -> str | None:
+        addr = wallet_address.lower()
+        if addr not in self._wallet_proxy_map:
+            slots = self._active_ip_slots()
+            self._wallet_proxy_map[addr] = slots[len(self._wallet_proxy_map) % len(slots)]
+        proxy_url = self._wallet_proxy_map[addr]
+        if proxy_url and time.time() < self._proxy_cooloff.get(proxy_url, 0.0):
+            self._wallet_proxy_map[addr] = None
+            return None
+        return proxy_url
+
+    def get_ip_group_size(self, wallet_address: str, active_wallets: list[WalletAccount] | None = None) -> int:
+        target_slot = self.get_wallet_proxy(wallet_address)
+        if active_wallets:
+            return sum(1 for w in active_wallets if self.get_wallet_proxy(w.address) == target_slot)
+        return max(1, sum(1 for v in self._wallet_proxy_map.values() if v == target_slot))
+
+    def get_wallet_slot_indices(self, wallets: list[WalletAccount]) -> dict[str, tuple[int, int]]:
+        """For each wallet address, return (index_within_same_ip, total_wallets_on_that_ip)."""
+        self.assign_wallet_proxies(wallets)
+        buckets: dict[str | None, list[str]] = {}
+        for w in wallets:
+            slot = self.get_wallet_proxy(w.address)
+            buckets.setdefault(slot, []).append(w.address)
+        res: dict[str, tuple[int, int]] = {}
+        for addr_list in buckets.values():
+            total = len(addr_list)
+            for idx, addr in enumerate(addr_list):
+                res[addr] = (idx, total)
+        return res
+
+    async def _fallback_wallet_to_direct(self, wallet_address: str, failed_proxy: str | None) -> None:
+        addr = wallet_address.lower()
+        if failed_proxy:
+            self._proxy_cooloff[failed_proxy] = time.time() + 180.0
+        self._wallet_proxy_map[addr] = None
+        old_cl = self._wallet_clients.pop(addr, None)
+        if old_cl and not old_cl.is_closed:
+            try:
+                await old_cl.aclose()
+            except Exception:
+                pass
 
     def _get_headers(self, wallet_address: str | None = None, slug: str | None = None) -> dict[str, str]:
         """Construct standard OpenSea API headers including auth token and API key if available."""
@@ -293,44 +400,131 @@ class OpenSeaClient:
         return self._client
 
     async def get_wallet_client(self, wallet_address: str) -> httpx.AsyncClient:
-        """Dedicated client with isolated cookie jar for a specific wallet."""
+        """Dedicated client with isolated cookie jar (and assigned proxy) for a specific wallet."""
         addr = wallet_address.lower()
         cl = self._wallet_clients.get(addr)
         if cl is None or cl.is_closed:
-            cl = httpx.AsyncClient(
-                timeout=self.timeout_seconds,
-                headers={"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"},
-                limits=httpx.Limits(max_connections=15, max_keepalive_connections=15, keepalive_expiry=120.0),
-                http2=True,
-                follow_redirects=True,
-            )
+            proxy_url = self.get_wallet_proxy(addr)
+            kwargs: dict[str, Any] = {
+                "timeout": self.timeout_seconds,
+                "headers": {"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"},
+                "limits": httpx.Limits(max_connections=15, max_keepalive_connections=15, keepalive_expiry=120.0),
+                "http2": True,
+                "follow_redirects": True,
+            }
+            if proxy_url:
+                kwargs["proxy"] = proxy_url
+            cl = httpx.AsyncClient(**kwargs)
             self._wallet_clients[addr] = cl
         return cl
 
-    async def get_rest_client(self) -> httpx.AsyncClient:
-        """Dedicated HTTP/2 pool for OpenSea Developer REST API v2 (api.opensea.io)."""
-        if self._rest_client is None or self._rest_client.is_closed:
-            self._rest_client = httpx.AsyncClient(
+    async def get_rest_client(self, wallet_address: str | None = None) -> httpx.AsyncClient:
+        """Dedicated HTTP/1.1 parallel connection pool per IP slot for OpenSea REST API v2."""
+        # Preserve direct client mock override when unproxied or tests assign _rest_client directly
+        if wallet_address is None:
+            if self._rest_client is None or self._rest_client.is_closed:
+                self._rest_client = httpx.AsyncClient(
+                    timeout=self.timeout_seconds,
+                    headers={"accept": "application/json", "user-agent": "OpenSeaMintBot/2.0"},
+                    limits=httpx.Limits(max_connections=30, max_keepalive_connections=30, keepalive_expiry=120.0),
+                    http2=False,
+                    follow_redirects=True,
+                )
+            return self._rest_client
+
+        proxy_url = self.get_wallet_proxy(wallet_address)
+        if proxy_url is None:
+            return await self.get_rest_client(None)
+
+        # Even if proxies are set, if a unit test injected a custom _rest_client mock directly (no real pool)
+        if self._rest_client is not None and not isinstance(self._rest_client, httpx.AsyncClient):
+            return self._rest_client
+
+        rcl = self._rest_clients.get(proxy_url)
+        if rcl is None or rcl.is_closed:
+            rcl = httpx.AsyncClient(
                 timeout=self.timeout_seconds,
                 headers={"accept": "application/json", "user-agent": "OpenSeaMintBot/2.0"},
-                limits=httpx.Limits(max_connections=25, max_keepalive_connections=25, keepalive_expiry=120.0),
-                http2=True,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=20, keepalive_expiry=120.0),
+                http2=False,
+                proxy=proxy_url,
                 follow_redirects=True,
             )
-        return self._rest_client
+            self._rest_clients[proxy_url] = rcl
+        return rcl
 
     async def warmup_rest(self) -> None:
-        """Pre-warm TLS/HTTP2 socket to api.opensea.io without consuming rate-limit quota."""
+        """Pre-warm TLS/HTTP sockets to api.opensea.io across Direct + all proxy slots."""
         if not self.api_key:
             return
-        try:
-            rest_cl = await self.get_rest_client()
-            await rest_cl.head(
-                f"{OPENSEA_API_V2_URL}/",
-                headers={"x-api-key": self.api_key, "accept": "application/json"},
-            )
-        except Exception:
-            pass
+        async def _warm_one(rcl: httpx.AsyncClient) -> None:
+            try:
+                await rcl.head(
+                    f"{OPENSEA_API_V2_URL}/",
+                    headers={"x-api-key": self.api_key, "accept": "application/json"},
+                )
+            except Exception:
+                pass
+
+        coros = []
+        base_rcl = await self.get_rest_client(None)
+        coros.append(_warm_one(base_rcl))
+        for proxy_url in self.proxies:
+            if time.time() < self._proxy_cooloff.get(proxy_url, 0.0):
+                continue
+            rcl = self._rest_clients.get(proxy_url)
+            if rcl is None or rcl.is_closed:
+                rcl = httpx.AsyncClient(
+                    timeout=self.timeout_seconds,
+                    headers={"accept": "application/json", "user-agent": "OpenSeaMintBot/2.0"},
+                    limits=httpx.Limits(max_connections=20, max_keepalive_connections=20, keepalive_expiry=120.0),
+                    http2=False,
+                    proxy=proxy_url,
+                    follow_redirects=True,
+                )
+                self._rest_clients[proxy_url] = rcl
+            coros.append(_warm_one(rcl))
+        await asyncio.gather(*coros, return_exceptions=True)
+
+    async def test_proxies_opensea(self, proxies: list[str] | None = None) -> list[dict[str, Any]]:
+        """Test Direct + all proxies against OpenSea GraphQL (handshake + warm RTT)."""
+        targets: list[str | None] = [None] + parse_proxy_list(proxies if proxies is not None else self.proxies)
+
+        async def _probe(slot: str | None) -> dict[str, Any]:
+            label = "Direct (Server IP)" if slot is None else mask_proxy_url(slot)
+            kwargs: dict[str, Any] = {
+                "timeout": 7.0,
+                "headers": {"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36"},
+                "http2": True,
+                "follow_redirects": True,
+            }
+            if slot:
+                kwargs["proxy"] = slot
+            try:
+                async with httpx.AsyncClient(**kwargs) as cl:
+                    t0 = time.time()
+                    r1 = await cl.post(
+                        GRAPHQL_URL,
+                        json={"operationName": "DoctorCheck", "query": "query DoctorCheck { __typename }", "variables": {}},
+                        headers=self._get_headers(),
+                    )
+                    cold_ms = int((time.time() - t0) * 1000)
+                    if r1.status_code != 200:
+                        return {"label": label, "proxy": slot, "ok": False, "status_code": r1.status_code, "cold_ms": cold_ms, "warm_ms": 0, "error": f"HTTP {r1.status_code}"}
+                    t1 = time.time()
+                    r2 = await cl.post(
+                        GRAPHQL_URL,
+                        json={"operationName": "DoctorCheck", "query": "query DoctorCheck { __typename }", "variables": {}},
+                        headers=self._get_headers(),
+                    )
+                    warm_ms = int((time.time() - t1) * 1000)
+                    if r2.status_code == 200:
+                        return {"label": label, "proxy": slot, "ok": True, "status_code": 200, "cold_ms": cold_ms, "warm_ms": warm_ms, "error": ""}
+                    return {"label": label, "proxy": slot, "ok": False, "status_code": r2.status_code, "cold_ms": cold_ms, "warm_ms": warm_ms, "error": f"HTTP {r2.status_code}"}
+            except Exception as ex:
+                return {"label": label, "proxy": slot, "ok": False, "status_code": 0, "cold_ms": 0, "warm_ms": 0, "error": f"{type(ex).__name__}: {str(ex)[:60]}"}
+
+        return list(await asyncio.gather(*[_probe(s) for s in targets]))
 
     async def close(self) -> None:
         self.stop_heartbeat()
@@ -341,6 +535,10 @@ class OpenSeaClient:
             await self._client.aclose()
         if self._rest_client and not self._rest_client.is_closed:
             await self._rest_client.aclose()
+        for rcl in self._rest_clients.values():
+            if not rcl.is_closed:
+                await rcl.aclose()
+        self._rest_clients.clear()
         for cl in self._wallet_clients.values():
             if not cl.is_closed:
                 await cl.aclose()
@@ -604,65 +802,81 @@ class OpenSeaClient:
         )
 
     async def authenticate_wallet(self, wallet: WalletAccount, chain_id: int, slug: str) -> None:
-        """Authenticate wallet using SIWE on OpenSea with its isolated client."""
+        """Authenticate wallet using SIWE on OpenSea with its isolated client (auto-fallback on proxy error)."""
         addr_lower = wallet.address.lower()
         if addr_lower in self._authenticated_wallets and addr_lower in self._wallet_tokens:
             return
 
-        client = await self.get_wallet_client(wallet.address)
-        headers = {
-            "accept": "application/json",
-            "origin": SITE_URL,
-            "referer": f"{SITE_URL}/collection/{slug}",
-        }
-        if self.api_key:
-            headers["x-api-key"] = self.api_key
+        for _auth_try in range(2):
+            client = await self.get_wallet_client(wallet.address)
+            assigned_proxy = self._wallet_proxy_map.get(addr_lower)
+            headers = {
+                "accept": "application/json",
+                "origin": SITE_URL,
+                "referer": f"{SITE_URL}/collection/{slug}",
+            }
+            if self.api_key:
+                headers["x-api-key"] = self.api_key
 
-        # 1. Fetch nonce via POST
-        nonce_resp = await client.post(f"{SITE_URL}/__api/auth/siwe/nonce", headers=headers)
-        nonce_resp.raise_for_status()
-        nonce_data = nonce_resp.json()
-        nonce = nonce_data.get("nonce") if isinstance(nonce_data, dict) else str(nonce_data)
+            try:
+                # 1. Fetch nonce via POST
+                nonce_resp = await client.post(f"{SITE_URL}/__api/auth/siwe/nonce", headers=headers)
+                if nonce_resp.status_code == 403 and assigned_proxy:
+                    await self._fallback_wallet_to_direct(wallet.address, assigned_proxy)
+                    continue
+                nonce_resp.raise_for_status()
+                nonce_data = nonce_resp.json()
+                nonce = nonce_data.get("nonce") if isinstance(nonce_data, dict) else str(nonce_data)
 
-        # 2. Construct SIWE message strictly per OpenSea requirements
-        domain = "opensea.io"
-        issued_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        address = wallet.address
+                # 2. Construct SIWE message strictly per OpenSea requirements
+                domain = "opensea.io"
+                issued_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                address = wallet.address
 
-        message = (
-            f"{domain} wants you to sign in with your Ethereum account:\n{address}\n\n"
-            f"{SIWE_STATEMENT}\n\nURI: {SITE_URL}\nVersion: 1\nChain ID: {chain_id}\n"
-            f"Nonce: {nonce}\nIssued At: {issued_at}"
-        )
+                message = (
+                    f"{domain} wants you to sign in with your Ethereum account:\n{address}\n\n"
+                    f"{SIWE_STATEMENT}\n\nURI: {SITE_URL}\nVersion: 1\nChain ID: {chain_id}\n"
+                    f"Nonce: {nonce}\nIssued At: {issued_at}"
+                )
 
-        signature = wallet.sign_personal_message(message.encode("utf-8"))
+                signature = wallet.sign_personal_message(message.encode("utf-8"))
 
-        # 3. Verify
-        verify_body = {
-            "message": {
-                "domain": domain,
-                "address": address,
-                "statement": SIWE_STATEMENT,
-                "uri": SITE_URL,
-                "version": "1",
-                "chainId": str(chain_id),
-                "nonce": nonce,
-                "issuedAt": issued_at,
-                "accountType": "Ethereum",
-            },
-            "signature": signature,
-            "chainArch": "EVM",
-        }
-        verify_resp = await client.post(f"{SITE_URL}/__api/auth/siwe/verify", json=verify_body, headers=headers)
-        if verify_resp.status_code == 200:
-            self._authenticated_wallets.add(addr_lower)
-            for cookie in client.cookies.jar:
-                if cookie.name == "access_token":
-                    self._wallet_tokens[addr_lower] = cookie.value
-                    break
+                # 3. Verify
+                verify_body = {
+                    "message": {
+                        "domain": domain,
+                        "address": address,
+                        "statement": SIWE_STATEMENT,
+                        "uri": SITE_URL,
+                        "version": "1",
+                        "chainId": str(chain_id),
+                        "nonce": nonce,
+                        "issuedAt": issued_at,
+                        "accountType": "Ethereum",
+                    },
+                    "signature": signature,
+                    "chainArch": "EVM",
+                }
+                verify_resp = await client.post(f"{SITE_URL}/__api/auth/siwe/verify", json=verify_body, headers=headers)
+                if verify_resp.status_code == 403 and assigned_proxy:
+                    await self._fallback_wallet_to_direct(wallet.address, assigned_proxy)
+                    continue
+                if verify_resp.status_code == 200:
+                    self._authenticated_wallets.add(addr_lower)
+                    for cookie in client.cookies.jar:
+                        if cookie.name == "access_token":
+                            self._wallet_tokens[addr_lower] = cookie.value
+                            break
+                return
+            except (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout):
+                if assigned_proxy:
+                    await self._fallback_wallet_to_direct(wallet.address, assigned_proxy)
+                    continue
+                raise
 
     async def authenticate_all_wallets(self, wallets: list[WalletAccount], chain_id: int, slug: str) -> None:
-        """Authenticate multiple wallets concurrently."""
+        """Assign proxy IP slots and authenticate multiple wallets concurrently."""
+        self.assign_wallet_proxies(wallets)
         tasks = [self.authenticate_wallet(w, chain_id, slug) for w in wallets]
         await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -701,7 +915,7 @@ class OpenSeaClient:
     ) -> tuple[str, Any, float]:
         """Try official OpenSea API v2 drop mint endpoint; never blocks GQL fallback."""
         try:
-            rest_cl = await self.get_rest_client()
+            rest_cl = await self.get_rest_client(wallet.address)
             resp = await rest_cl.post(
                 f"{OPENSEA_API_V2_URL}/drops/{collection.slug}/mint",
                 json={
@@ -763,6 +977,7 @@ class OpenSeaClient:
         variables: dict[str, Any],
         headers: dict[str, str],
         attempt: int,
+        has_proxy: bool = False,
     ) -> tuple[str, Any, float]:
         """Execute one attempt against OpenSea GraphQL (os2-web) MintActionTimelineQuery."""
         try:
@@ -776,11 +991,14 @@ class OpenSeaClient:
                 headers=headers,
             )
 
+            if resp.status_code == 403 and has_proxy:
+                return ("proxy_fallback", RuntimeError("OpenSea HTTP 403 on proxy; switching to direct fallback"), 0.001)
+
             if resp.status_code == 429:
                 retry_after_hdr = resp.headers.get("retry-after")
                 if retry_after_hdr:
                     try:
-                        delay = min(1.0, max(0.05, float(retry_after_hdr)))
+                        delay = min(0.85, max(0.05, float(retry_after_hdr)))
                     except ValueError:
                         delay = 0.08 + random.uniform(0.01, 0.02)
                 else:
@@ -799,7 +1017,15 @@ class OpenSeaClient:
                 err_text = ", ".join(err_msgs)
 
                 if "too many requests" in err_text.lower() or "rate limit" in err_text.lower() or "throttled" in err_text.lower():
-                    delay = min(1.0, 0.06 * (1.4 ** attempt) + random.uniform(0.01, 0.02))
+                    retry_after_hdr = resp.headers.get("retry-after")
+                    if retry_after_hdr:
+                        try:
+                            ra_val = float(retry_after_hdr)
+                            delay = min(0.65, max(0.06, ra_val * 0.30))
+                        except ValueError:
+                            delay = min(0.65, 0.08 * (1.4 ** attempt) + random.uniform(0.01, 0.03))
+                    else:
+                        delay = min(0.65, 0.08 * (1.4 ** attempt) + random.uniform(0.01, 0.03))
                     return ("retry", RuntimeError(f"OpenSea: Rate Limited ({err_text}), backing off {delay:.2f}s"), delay)
 
                 if "can not perform trading operations" in err_text.lower() or "cannot perform trading operations" in err_text.lower():
@@ -838,7 +1064,6 @@ class OpenSeaClient:
                     if is_not_started:
                         now_ts = time.time()
                         if stage.start_timestamp > 0 and now_ts < (stage.start_timestamp + 8.0):
-                            # Instant retry if clock has reached start_timestamp, minimal sleep otherwise
                             if now_ts >= stage.start_timestamp:
                                 poll_delay = 0.001
                             else:
@@ -859,6 +1084,10 @@ class OpenSeaClient:
                     last_err = RuntimeError(f"OpenSea: {', '.join(err_names)}")
 
             return ("fallback_retry", last_err or RuntimeError("Empty OpenSea GraphQL response"), 0.0)
+        except (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout) as px_err:
+            if has_proxy:
+                return ("proxy_fallback", px_err, 0.001)
+            return ("exception", px_err, 0.0)
         except Exception as e:
             return ("exception", e, 0.0)
 
@@ -871,9 +1100,10 @@ class OpenSeaClient:
         max_attempts: int = 30,
         retry_interval_ms: int = 200,
         single_attempt: bool = False,
+        allow_hedging: bool | None = None,
+        skip_rest: bool = False,
     ) -> MintAction:
-        """Fetch private/allowlist mint calldata using Hybrid REST v2 + GraphQL race with adaptive retry."""
-        client = await self.get_wallet_client(wallet.address)
+        """Fetch private/allowlist mint calldata using Hybrid REST v2 + GraphQL race with proxy awareness."""
         zero_addr = "0x0000000000000000000000000000000000000000"
         variables = {
             "address": wallet.address,
@@ -898,18 +1128,19 @@ class OpenSeaClient:
             "recipient": None,
         }
 
-        headers = self._get_headers(wallet.address, collection.slug)
-
         last_err: Exception | None = None
         attempts = 1 if single_attempt else max_attempts
 
         async def _query_once(att: int) -> tuple[str, Any, float]:
+            cur_client = await self.get_wallet_client(wallet.address)
+            has_proxy = self._wallet_proxy_map.get(wallet.address.lower()) is not None
+            headers = self._get_headers(wallet.address, collection.slug)
             cur_q = int(variables["toAssets"][0]["quantity"])
-            use_rest = bool(self.api_key) and time.time() >= self._rest_rate_limited_until
+            use_rest = (not skip_rest) and bool(self.api_key) and time.time() >= self._rest_rate_limited_until
 
             if use_rest:
                 gql_task = asyncio.create_task(
-                    self._query_gql_mint_action_once(client, stage, variables, headers, att)
+                    self._query_gql_mint_action_once(cur_client, stage, variables, headers, att, has_proxy=has_proxy)
                 )
                 rest_task = asyncio.create_task(
                     self._query_rest_mint_action_once(collection, wallet, stage, cur_q, att)
@@ -948,17 +1179,21 @@ class OpenSeaClient:
                 return (status, payload, delay)
             else:
                 return await self._query_gql_mint_action_once(
-                    client, stage, variables, headers, att
+                    cur_client, stage, variables, headers, att, has_proxy=has_proxy
                 )
+
+        if allow_hedging is None:
+            enable_hedging = (not single_attempt) and (self.get_ip_group_size(wallet.address) <= 2)
+        else:
+            enable_hedging = allow_hedging and (not single_attempt)
 
         attempt = 1
         while attempt <= attempts:
             current_q = int(variables["toAssets"][0]["quantity"])
             now_ts = time.time()
-            # Speculative Staggered Hedging at T-0:
-            # If attempt 1 right around drop activation takes >55ms, launch attempt 2 concurrently!
+            # Only fire speculative hedged Task2 if IP group has headroom (<=2 wallets/IP) and Task1 >115ms
             is_at_t0_window = (
-                not single_attempt
+                enable_hedging
                 and attempt == 1
                 and attempts >= 2
                 and stage.start_timestamp > 0
@@ -967,11 +1202,10 @@ class OpenSeaClient:
 
             if is_at_t0_window:
                 task1 = asyncio.create_task(_query_once(1))
-                done, _ = await asyncio.wait({task1}, timeout=0.055)
+                done, _ = await asyncio.wait({task1}, timeout=0.115)
                 if task1 in done:
                     status, payload, delay = task1.result()
                 else:
-                    # Task1 still in-flight after 55ms -> fire concurrent hedged probe Task2!
                     task2 = asyncio.create_task(_query_once(2))
                     d2, p2 = await asyncio.wait({task1, task2}, return_when=asyncio.FIRST_COMPLETED)
                     first_res = None
@@ -984,21 +1218,39 @@ class OpenSeaClient:
                                 await asyncio.gather(*p2, return_exceptions=True)
                             return res[1]
                         first_res = res
-                    # If neither was "ok", wait remaining
+                    # Briefly wait (max 50ms) for pending task in case it succeeds with "ok", else cancel cleanly
                     if p2:
-                        rem_res = await asyncio.gather(*p2, return_exceptions=True)
-                        for r_item in rem_res:
+                        d3, p3 = await asyncio.wait(p2, timeout=0.050)
+                        for t in d3:
+                            r_item = t.result()
                             if isinstance(r_item, tuple) and r_item[0] == "ok":
+                                for pt in p3:
+                                    pt.cancel()
                                 return r_item[1]
-                            if isinstance(r_item, tuple):
+                            if isinstance(r_item, tuple) and first_res is None:
                                 first_res = r_item
+                        for pt in p3:
+                            pt.cancel()
+                        if p3:
+                            await asyncio.gather(*p3, return_exceptions=True)
                     status, payload, delay = first_res or ("fallback_retry", RuntimeError("OpenSea unavailable"), 0.0)
-                    attempt = 2  # accounted for both tasks
+                    attempt = 2
             else:
                 status, payload, delay = await _query_once(attempt)
 
             if status == "ok":
                 return payload
+
+            if status == "proxy_fallback":
+                failed_px = self._wallet_proxy_map.get(wallet.address.lower())
+                await self._fallback_wallet_to_direct(wallet.address, failed_px)
+                if not stage.is_public:
+                    try:
+                        await self.authenticate_wallet(wallet, collection.chain_id, collection.slug)
+                    except Exception:
+                        pass
+                attempt += 1
+                continue
 
             last_err = payload if isinstance(payload, Exception) else RuntimeError(str(payload))
             if single_attempt:
@@ -1091,12 +1343,12 @@ class OpenSeaClient:
         except Exception:
             pass
 
-        client = await self.get_wallet_client(wallet.address)
-        headers = self._get_headers(wallet.address, collection.slug)
+        assigned_proxy = self._wallet_proxy_map.get(wallet.address.lower())
 
-        # Query DropEligibilityQuery
-        try:
-            resp = await client.post(
+        async def _post_elig() -> httpx.Response:
+            cl = await self.get_wallet_client(wallet.address)
+            hdrs = self._get_headers(wallet.address, collection.slug)
+            return await cl.post(
                 GRAPHQL_URL,
                 json={
                     "operationName": "DropEligibilityQuery",
@@ -1106,8 +1358,24 @@ class OpenSeaClient:
                         "address": wallet.address,
                     },
                 },
-                headers=headers,
+                headers=hdrs,
             )
+
+        # Query DropEligibilityQuery (with single automatic direct fallback if proxy fails/403)
+        try:
+            try:
+                resp = await _post_elig()
+            except (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout):
+                if not assigned_proxy:
+                    raise
+                await self._fallback_wallet_to_direct(wallet.address, assigned_proxy)
+                await self.authenticate_wallet(wallet, collection.chain_id, collection.slug)
+                resp = await _post_elig()
+
+            if resp.status_code == 403 and assigned_proxy:
+                await self._fallback_wallet_to_direct(wallet.address, assigned_proxy)
+                await self.authenticate_wallet(wallet, collection.chain_id, collection.slug)
+                resp = await _post_elig()
             if resp.status_code == 200:
                 d = resp.json().get("data", {}).get("dropBySlug", {})
                 account_elig = d.get("accountStageEligibility") or {}

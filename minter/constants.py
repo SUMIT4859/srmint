@@ -89,6 +89,10 @@ CHAINS = {
         "explorer": "https://robin.etherscan.io",
         "default_rpc": "https://rpc.mainnet.chain.robinhood.com",
         "fallback_rpc": "https://rpc.mainnet.chain.robinhood.com",
+        "extra_rpcs": [
+            "https://robinhood.drpc.org",
+            "https://robinhood-rpc.publicnode.com",
+        ],
         "fee_recipient": OPENSEA_FEE_RECIPIENT,
     },
     57073: {
@@ -143,6 +147,11 @@ def get_tx_explorer_url(chain_id: int, tx_hash: str) -> str:
 def get_fee_recipient(chain_id: int) -> str:
     info = get_chain_info(chain_id)
     return info.get("fee_recipient", OPENSEA_FEE_RECIPIENT)
+
+
+def get_extra_rpcs(chain_id: int) -> list[str]:
+    info = get_chain_info(chain_id)
+    return list(info.get("extra_rpcs", []))
 
 
 SEADROP_ERROR_SELECTORS = {
