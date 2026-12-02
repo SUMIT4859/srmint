@@ -2560,6 +2560,50 @@ def test_eligibility_retry_no_false_cache_and_refresh():
             assert "Eligible" in txt2 and "Check Failed" not in txt2
             assert len(bot._card_sessions[10]["selected_wallets"]) == 1
 
+            # 3. Verify switching between multi-stages uses all-stage cache (0 extra queries) and stays instant!
+            stage2 = DropStage(
+                uuid="s-fcfs", label="FCFS", stage_type="SIGNED_PRESALE", stage_index=1,
+                start_time="", end_time="", start_timestamp=int(time.time()) + 120, end_timestamp=int(time.time()) + 900,
+                max_per_wallet=2, price_wei=0, price_symbol="ETH", price_unit=0.0,
+            )
+            multi_coll = CollectionInfo(
+                name="MultiElig", slug="multi-elig", contract_address="0x" + "5" * 40,
+                image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=0, max_supply=100, stages=[stage, stage2],
+            )
+            query_cnt = {"n": 0}
+
+            async def track_elig(c, w, force_refresh=False, chain_client=None):
+                from minter.client import WalletEligibility
+                cache_k = (c.slug, w.address.lower())
+                if not force_refresh and cache_k in bot.opensea._wallet_stage_elig_cache:
+                    return bot.opensea._wallet_stage_elig_cache[cache_k]
+                query_cnt["n"] += 1
+                el = {
+                    stage.uuid: WalletEligibility(True, max_mintable=1, reason="Eligible (1 Left)"),
+                    stage2.uuid: WalletEligibility(True, max_mintable=2, reason="Eligible (2 Left)"),
+                }
+                bot.opensea._wallet_stage_elig_cache[cache_k] = el
+                return el
+
+            bot.opensea.proxies = ["http://u:p@1.2.3.4:8000"]
+            bot.opensea.fetch_collection = AsyncMock(return_value=multi_coll)
+            bot.opensea.check_wallet_eligibility_all_stages = track_elig
+            await bot.handle_mint_command(123, "https://opensea.io/collection/multi-elig")
+            assert query_cnt["n"] == 1
+            # Switching to Stage 2 (FCFS) must make ZERO extra OpenSea queries!
+            mid_multi = bot._active_sessions[123]["message_id"]
+            await bot.handle_callback({
+                "id": "cb_st1", "data": "stage_1",
+                "message": {"chat": {"id": 123}, "message_id": mid_multi},
+            })
+            assert query_cnt["n"] == 1, f"Stage switch re-queried unexpectedly ({query_cnt['n']})"
+            # Explicit Refresh Eligibility MUST force a fresh query!
+            await bot.handle_callback({
+                "id": "cb_ref2", "data": "refresh_eligibility",
+                "message": {"chat": {"id": 123}, "message_id": mid_multi},
+            })
+            assert query_cnt["n"] == 2
+
     asyncio.run(run_test())
 
 

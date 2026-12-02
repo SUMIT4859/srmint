@@ -928,18 +928,18 @@ class OpenSeaClient:
         )
 
     @staticmethod
-    def _get_retry_delay(resp: httpx.Response | None, attempt: int, base: float = 0.30, max_delay: float = 1.8) -> float:
-        """Compute bounded retry delay from Retry-After header (if real headers exist) or exponential backoff."""
+    def _get_retry_delay(resp: httpx.Response | None, attempt: int, base: float = 0.18, max_delay: float = 0.65) -> float:
+        """Compute bounded short retry delay from Retry-After header (if real headers exist) or backoff."""
         if resp is not None:
             hdrs = getattr(resp, "headers", None)
             if isinstance(hdrs, (dict, httpx.Headers)):
                 ra = hdrs.get("retry-after")
                 if ra is not None:
                     try:
-                        return min(max_delay, max(0.20, float(ra)))
+                        return min(max_delay, max(0.10, float(ra)))
                     except (TypeError, ValueError):
                         pass
-        return min(max_delay, base * (1.6 ** attempt) + random.uniform(0.02, 0.08))
+        return min(max_delay, base * (1.5 ** attempt) + random.uniform(0.01, 0.05))
 
     async def authenticate_wallet(self, wallet: WalletAccount, chain_id: int, slug: str) -> None:
         """Authenticate wallet using SIWE on OpenSea with retry + automatic Direct IP fallback."""
@@ -947,6 +947,7 @@ class OpenSeaClient:
         if addr_lower in self._authenticated_wallets and addr_lower in self._wallet_tokens:
             return
 
+        req_timeout = min(4.5, max(2.0, float(self.timeout_seconds)))
         max_auth_tries = 3
         for auth_try in range(max_auth_tries):
             client = await self.get_wallet_client(wallet.address)
@@ -960,8 +961,11 @@ class OpenSeaClient:
                 headers["x-api-key"] = self.api_key
 
             try:
-                # 1. Fetch nonce via POST
-                nonce_resp = await client.post(f"{SITE_URL}/__api/auth/siwe/nonce", headers=headers)
+                # 1. Fetch nonce via POST (bounded 4.5s wait avoids 10s socket stalls blocking UI batch)
+                nonce_resp = await asyncio.wait_for(
+                    client.post(f"{SITE_URL}/__api/auth/siwe/nonce", headers=headers),
+                    timeout=req_timeout,
+                )
                 if nonce_resp.status_code == 403 and assigned_proxy:
                     await self._fallback_wallet_to_direct(wallet.address, assigned_proxy)
                     continue
@@ -1003,7 +1007,10 @@ class OpenSeaClient:
                     "signature": signature,
                     "chainArch": "EVM",
                 }
-                verify_resp = await client.post(f"{SITE_URL}/__api/auth/siwe/verify", json=verify_body, headers=headers)
+                verify_resp = await asyncio.wait_for(
+                    client.post(f"{SITE_URL}/__api/auth/siwe/verify", json=verify_body, headers=headers),
+                    timeout=req_timeout,
+                )
                 if verify_resp.status_code == 403 and assigned_proxy:
                     await self._fallback_wallet_to_direct(wallet.address, assigned_proxy)
                     continue
@@ -1027,7 +1034,7 @@ class OpenSeaClient:
                     await asyncio.sleep(self._get_retry_delay(None, auth_try))
                     continue
                 raise
-            except (httpx.TimeoutException, httpx.NetworkError):
+            except (httpx.TimeoutException, httpx.NetworkError, TimeoutError):
                 if auth_try < max_auth_tries - 1:
                     await asyncio.sleep(self._get_retry_delay(None, auth_try))
                     continue
@@ -1474,17 +1481,26 @@ class OpenSeaClient:
 
         results: dict[str, WalletEligibility] = {}
 
-        # Check on-chain ground truth balance for this wallet on this collection contract
-        on_chain_balance = 0
-        if chain_client and getattr(collection, "contract_address", ""):
+        # Check on-chain balance AND ensure SIWE auth concurrently so RPC + SIWE never add sequentially
+        async def _fetch_onchain_balance() -> int:
+            if chain_client and getattr(collection, "contract_address", ""):
+                try:
+                    addr_padded = wallet.address[2:].lower().rjust(64, "0")
+                    call_data = "0x70a08231" + addr_padded
+                    bal_hex = await chain_client.call(collection.contract_address, call_data)
+                    if bal_hex and bal_hex != "0x":
+                        return int(bal_hex, 16)
+                except Exception:
+                    return 0
+            return 0
+
+        async def _ensure_siwe() -> None:
             try:
-                addr_padded = wallet.address[2:].lower().rjust(64, "0")
-                call_data = "0x70a08231" + addr_padded
-                bal_hex = await chain_client.call(collection.contract_address, call_data)
-                if bal_hex and bal_hex != "0x":
-                    on_chain_balance = int(bal_hex, 16)
+                await self.authenticate_wallet(wallet, collection.chain_id, collection.slug)
             except Exception:
-                on_chain_balance = 0
+                pass
+
+        on_chain_balance, _ = await asyncio.gather(_fetch_onchain_balance(), _ensure_siwe())
 
         # 1. Pre-fill any public stages
         for st in collection.stages:
@@ -1500,28 +1516,25 @@ class OpenSeaClient:
                     max_mintable=rem,
                 )
 
-        # Ensure wallet has an active SIWE session (cached, runs at most once per session)
-        try:
-            await self.authenticate_wallet(wallet, collection.chain_id, collection.slug)
-        except Exception:
-            pass
-
         assigned_proxy = self._wallet_proxy_map.get(wallet.address.lower())
 
         async def _post_elig() -> httpx.Response:
             cl = await self.get_wallet_client(wallet.address)
             hdrs = self._get_headers(wallet.address, collection.slug)
-            return await cl.post(
-                GRAPHQL_URL,
-                json={
-                    "operationName": "DropEligibilityQuery",
-                    "query": ELIGIBILITY_QUERY,
-                    "variables": {
-                        "collectionSlug": collection.slug,
-                        "address": wallet.address,
+            return await asyncio.wait_for(
+                cl.post(
+                    GRAPHQL_URL,
+                    json={
+                        "operationName": "DropEligibilityQuery",
+                        "query": ELIGIBILITY_QUERY,
+                        "variables": {
+                            "collectionSlug": collection.slug,
+                            "address": wallet.address,
+                        },
                     },
-                },
-                headers=hdrs,
+                    headers=hdrs,
+                ),
+                timeout=min(4.5, max(2.0, float(self.timeout_seconds))),
             )
 
         # Query DropEligibilityQuery with transient retry & Direct IP fallback; NEVER cache failed checks as "Not on Allowlist"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import os
 import sys
 import time
@@ -271,10 +272,10 @@ class TelegramBot:
 
         eligibility_cache = session.setdefault("eligibility_cache", {})
 
-        # Pre-fetch eligibility for uncached/failed wallets with clean per-IP concurrency pacing
+        # Pre-fetch eligibility for uncached/failed wallets concurrently across all IPs
         if not stage.is_public:
             if isinstance(self.opensea, OpenSeaClient) and all_configured_wallets:
-                self.opensea.assign_wallet_proxies(all_configured_wallets)
+                self.opensea.assign_wallet_proxies(all_configured_wallets, preserve_existing=True)
             uncached = [
                 w for w in all_configured_wallets
                 if force_refresh_eligibility
@@ -282,33 +283,29 @@ class TelegramBot:
                 or str(getattr(eligibility_cache.get((stage.uuid, w.address)), "reason", "")).startswith("Check Failed")
             ]
             if uncached:
-                ip_sems: dict[str | None, asyncio.Semaphore] = {}
+                has_proxies = bool(getattr(self.opensea, "proxies", []))
+                # Only throttle concurrency when unproxied (>5 wallets on 1 IP); proxied pools run 100% parallel!
+                direct_sem = None if (has_proxies or len(uncached) <= 5) else asyncio.Semaphore(5)
+                addr_to_wallet_addr = {aw.address.lower(): aw.address for aw in all_configured_wallets}
 
                 async def fetch_one(w: WalletAccount):
-                    slot = (
-                        self.opensea.get_wallet_proxy(w.address)
-                        if hasattr(self.opensea, "get_wallet_proxy")
-                        else None
-                    )
-                    sem = ip_sems.setdefault(slot, asyncio.Semaphore(1))
-                    async with sem:
-                        try:
+                    try:
+                        async with (direct_sem if direct_sem is not None else nullcontext()):
                             all_stage_map = await self.opensea.check_wallet_eligibility_all_stages(
                                 coll, w, force_refresh=force_refresh_eligibility, chain_client=self.chain
                             )
-                            for s_uuid, el in all_stage_map.items():
-                                eligibility_cache[(s_uuid, w.address)] = el
-                            # Sync cross-populated wallets from OpenSea's response without failing on mocked dicts
-                            raw_stage_cache = getattr(self.opensea, "_wallet_stage_elig_cache", None)
-                            if isinstance(raw_stage_cache, dict):
-                                for (c_slug, w_addr), st_map in raw_stage_cache.items():
-                                    if c_slug == coll.slug:
-                                        for s_uuid, el in st_map.items():
-                                            for act_w in all_configured_wallets:
-                                                if act_w.address.lower() == w_addr:
-                                                    eligibility_cache[(s_uuid, act_w.address)] = el
-                        except Exception:
-                            eligibility_cache[(stage.uuid, w.address)] = WalletEligibility(False, reason="Check Failed (Tap Refresh)")
+                        for s_uuid, el in all_stage_map.items():
+                            eligibility_cache[(s_uuid, w.address)] = el
+                        # Sync cross-populated wallets cleanly in O(1) lookup
+                        raw_stage_cache = getattr(self.opensea, "_wallet_stage_elig_cache", None)
+                        if isinstance(raw_stage_cache, dict):
+                            for (c_slug, w_addr), st_map in raw_stage_cache.items():
+                                orig_addr = addr_to_wallet_addr.get(w_addr) if c_slug == coll.slug else None
+                                if orig_addr:
+                                    for s_uuid, el in st_map.items():
+                                        eligibility_cache[(s_uuid, orig_addr)] = el
+                    except Exception:
+                        eligibility_cache[(stage.uuid, w.address)] = WalletEligibility(False, reason="Check Failed (Tap Refresh)")
 
                 await asyncio.gather(*(fetch_one(w) for w in uncached))
 
@@ -1201,7 +1198,10 @@ class TelegramBot:
                     session["expected_price_wei"] = new_stage.price_wei
                     session["expected_price_unit"] = new_stage.price_unit
                     session["expected_price_symbol"] = new_stage.price_symbol
-                    await self._refresh_card_eligibility(chat_id, msg_id, session)
+                    # Use all-stage cache populated on initial check for instant stage switches;
+                    # only uncached/failed wallets will query automatically, or user can tap Refresh Eligibility.
+                    session.pop("auto_filtered_stage", None)
+                    await self.render_mint_card(chat_id, msg_id, force_refresh_eligibility=False)
         elif data == "refresh_eligibility":
             if session:
                 await self._refresh_card_eligibility(chat_id, msg_id, session)
