@@ -582,16 +582,114 @@ class MintEngine:
             broadcast_started = True
             broadcast_start = time.time()
 
-            async def broadcast_presigned(w_addr: str, raw_bytes: bytes) -> None:
+            gas_bump_lock = asyncio.Lock()
+            bumped_gas_cache: dict[str, GasFees | None] = {"fees": None}
+
+            async def _broadcast_with_recovery(
+                r: WalletMintResult,
+                raw_bytes: bytes,
+                w: WalletAccount,
+                nonce: int,
+                os_tries: int = 1,
+                is_presigned: bool = False,
+            ) -> None:
                 t0 = time.time()
+                cur_raw = raw_bytes
+                last_err: Exception | None = None
+
+                for b_attempt in range(2):
+                    try:
+                        await active_chain.broadcast_raw_transaction(cur_raw)
+                        r.broadcast_time_ms = int((time.time() - t0) * 1000)
+                        if is_presigned:
+                            print(f"[T-0] {w.label}: PreSigned | RPC={r.broadcast_time_ms}ms")
+                        else:
+                            print(
+                                f"[T-0] {w.label}: OS={r.calldata_time_ms}ms "
+                                f"(tries={os_tries}) | RPC={r.broadcast_time_ms}ms"
+                            )
+                        return
+                    except Exception as ex:
+                        last_err = ex
+                        err_lower = str(ex).lower()
+                        is_transient = any(
+                            k in err_lower
+                            for k in ("429", "timeout", "timed out", "http 50", "connect", "reset", "temporarily")
+                        )
+                        is_gas_err = any(
+                            k in err_lower
+                            for k in (
+                                "base fee",
+                                "fee cap",
+                                "max fee per gas less than",
+                                "transaction underpriced",
+                                "replacement transaction underpriced",
+                            )
+                        )
+
+                        if b_attempt == 0 and is_gas_err and custom_gas_usd == 0:
+                            meta = prepared_tx_meta.get(w.address)
+                            if meta:
+                                try:
+                                    async with gas_bump_lock:
+                                        cached_bump = bumped_gas_cache["fees"]
+                                        if cached_bump is None:
+                                            fresh_fees = await active_chain.get_gas_fees(
+                                                fee_multiplier=max(self.config.scheduled_fee_multiplier, 3.0),
+                                                priority_fee_gwei=self.config.max_priority_fee_gwei,
+                                                fast_mode=True,
+                                            )
+                                            floor_mult = 2 if chain_id == 1 else 3
+                                            min_bumped_max = max(
+                                                fresh_fees.max_fee_per_gas,
+                                                gas_fees.max_fee_per_gas * floor_mult,
+                                            )
+                                            min_bumped_prio = max(
+                                                fresh_fees.max_priority_fee_per_gas,
+                                                gas_fees.max_priority_fee_per_gas,
+                                            )
+                                            cached_bump = GasFees(
+                                                base_fee_per_gas=fresh_fees.base_fee_per_gas,
+                                                max_priority_fee_per_gas=min_bumped_prio,
+                                                max_fee_per_gas=max(min_bumped_max, min_bumped_prio),
+                                            )
+                                            bumped_gas_cache["fees"] = cached_bump
+                                    to_addr, val_wei, cdata_bytes = meta
+                                    bump_tx = {
+                                        "type": 2,
+                                        "chainId": chain_id,
+                                        "nonce": nonce,
+                                        "maxPriorityFeePerGas": cached_bump.max_priority_fee_per_gas,
+                                        "maxFeePerGas": cached_bump.max_fee_per_gas,
+                                        "gas": self.config.gas_limit,
+                                        "to": to_addr,
+                                        "value": val_wei,
+                                        "data": cdata_bytes,
+                                    }
+                                    cur_raw, new_hash = w.sign_transaction(bump_tx)
+                                    r.tx_hash = new_hash
+                                    r.explorer_url = get_tx_explorer_url(chain_id, new_hash)
+                                    print(
+                                        f"[T-0] {w.label}: Gas spike recovery bump -> "
+                                        f"maxFee={cached_bump.max_fee_per_gas / 1e9:.4f} Gwei"
+                                    )
+                                    continue
+                                except Exception:
+                                    pass
+
+                        if b_attempt == 0 and is_transient:
+                            await asyncio.sleep(0.025)
+                            continue
+                        break
+
+                r.status = "FAILED"
+                r.error_message = f"Broadcast failed: {last_err}"
+
+            async def broadcast_presigned(w_addr: str, raw_bytes: bytes) -> None:
                 r = next(res for res in results if res.wallet.address == w_addr)
-                try:
-                    await active_chain.broadcast_raw_transaction(raw_bytes)
-                    r.broadcast_time_ms = int((time.time() - t0) * 1000)
-                    print(f"[T-0] {r.wallet.label}: PreSigned | RPC={r.broadcast_time_ms}ms")
-                except Exception as ex:
-                    r.status = "FAILED"
-                    r.error_message = f"Broadcast failed: {ex}"
+                await _broadcast_with_recovery(
+                    r, raw_bytes, r.wallet, nonces[w_addr], is_presigned=True
+                )
 
             pipeline_sem = asyncio.Semaphore(25)
             t0_slot_info = (
@@ -615,7 +713,7 @@ class MintEngine:
                 async with pipeline_sem:
                     try:
                         os_extra = (
-                            {"allow_hedging": (s_total <= 2)}
+                            {"allow_hedging": (s_total == 1)}
                             if isinstance(self.opensea, OpenSeaClient)
                             else {}
                         )
@@ -672,17 +770,13 @@ class MintEngine:
                 r.explorer_url = get_tx_explorer_url(chain_id, tx_hash)
 
                 # IMMEDIATELY BROADCAST this wallet's transaction!
-                t0 = time.time()
-                try:
-                    await active_chain.broadcast_raw_transaction(raw_bytes)
-                    r.broadcast_time_ms = int((time.time() - t0) * 1000)
-                    print(
-                        f"[T-0] {w.label}: OS={r.calldata_time_ms}ms "
-                        f"(tries={getattr(act, 'attempts', 1)}) | RPC={r.broadcast_time_ms}ms"
-                    )
-                except Exception as ex:
-                    r.status = "FAILED"
-                    r.error_message = f"Broadcast failed: {ex}"
+                await _broadcast_with_recovery(
+                    r,
+                    raw_bytes,
+                    w,
+                    nonce,
+                    os_tries=getattr(act, "attempts", 1),
+                )
 
             # Dispatch all tasks concurrently
             dispatch_tasks = []

@@ -90,6 +90,19 @@ class ChainClient:
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         await self.close()
 
+    @staticmethod
+    def _extract_host(url: str) -> str:
+        return url.split("//", 1)[-1].split("/", 1)[0]
+
+    @classmethod
+    def _check_http_status(cls, resp: Any, url: str, prefix: str = "HTTP") -> None:
+        status_code = getattr(resp, "status_code", 200)
+        if isinstance(status_code, int):
+            if status_code >= 400:
+                raise RuntimeError(f"{prefix} {status_code} [{cls._extract_host(url)}]")
+        else:
+            resp.raise_for_status()
+
     async def rpc_request(self, method: str, params: list[Any], use_fallback: bool = False) -> Any:
         url = self.fallback_rpc_url if (use_fallback and self.fallback_rpc_url) else self.rpc_url
         payload = {
@@ -101,7 +114,7 @@ class ChainClient:
         client = await self.get_client()
         try:
             resp = await client.post(url, json=payload, headers={"Content-Type": "application/json"})
-            resp.raise_for_status()
+            self._check_http_status(resp, url, prefix="RPC HTTP")
             data = resp.json()
             if "error" in data:
                 err = data["error"]
@@ -341,6 +354,7 @@ class ChainClient:
 
         if len(endpoints) > 1:
             async def send_to(endpoint_url: str) -> str:
+                host = self._extract_host(endpoint_url)
                 payload = {
                     "jsonrpc": "2.0",
                     "id": int(time.time() * 1000) % 1000000,
@@ -349,7 +363,7 @@ class ChainClient:
                 }
                 client = await self.get_client()
                 resp = await client.post(endpoint_url, json=payload, headers={"Content-Type": "application/json"})
-                resp.raise_for_status()
+                self._check_http_status(resp, endpoint_url, prefix="HTTP")
                 data = resp.json()
                 if "error" in data:
                     err = data["error"]
@@ -361,10 +375,10 @@ class ChainClient:
                         "already imported", "replacement transaction underpriced",
                     )):
                         return f"broadcasted ({msg})"
-                    raise RuntimeError(f"RPC Error [{endpoint_url}]: {msg}")
+                    raise RuntimeError(f"{msg} [{host}]")
                 res = data.get("result")
                 if not res:
-                    raise RuntimeError(f"Empty result from {endpoint_url}")
+                    raise RuntimeError(f"Empty result [{host}]")
                 return res
 
             tasks = [asyncio.create_task(send_to(u)) for u in endpoints]
@@ -376,7 +390,7 @@ class ChainClient:
                 try:
                     res = await fut
                     if res:
-                        # Cancel slower endpoint immediately to keep HTTP/2 sockets clean
+                        # Cancel slower endpoint immediately to keep HTTP sockets clean
                         for t in tasks:
                             if not t.done():
                                 t.cancel()
@@ -395,6 +409,11 @@ class ChainClient:
                     return f"broadcasted ({err})"
 
             if errors:
+                # Prefer concrete EVM/balance/gas rejection over generic 429/network timeouts
+                for err in errors:
+                    el = str(err).lower()
+                    if not any(t in el for t in ("http 429", "429", "timeout", "connect")):
+                        raise err
                 raise errors[0]
             raise RuntimeError("Broadcast failed on all endpoints")
 

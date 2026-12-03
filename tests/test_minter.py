@@ -2931,7 +2931,323 @@ def test_no_duplicate_countdown_or_launch_messages():
     asyncio.run(run_test())
 
 
+def test_slow_rest_does_not_block_gql_or_hedge_spam():
+    """Verify slow REST (~500ms) never stalls fast GQL retries and hedging waits 280ms only on 1-wallet IPs."""
+    from minter.client import CollectionInfo, DropStage, OpenSeaClient
+    from minter.wallet import WalletAccount
+
+    wallet1 = WalletAccount("0x" + "a" * 64, label="W1")
+    wallet2 = WalletAccount("0x" + "b" * 64, label="W2")
+    coll = CollectionInfo(
+        name="SpeedDrop", slug="speed-drop", contract_address="0x" + "2" * 40,
+        image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=10, max_supply=100, stages=[],
+    )
+    stage = DropStage(
+        uuid="s1", label="FCFS", stage_type="PRIVATE_SALE", stage_index=0,
+        start_time="", end_time="", start_timestamp=int(time.time()) - 1, end_timestamp=int(time.time()) + 100,
+        max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+    )
+
+    async def run_test():
+        # Case 1: Slow REST (0.5s) + GQL DropStageNotStarted on attempt 1 -> attempt 2 OK in <0.12s
+        client = OpenSeaClient(api_key="os_speed_key")
+        client._authenticated_wallets.add(wallet1.address.lower())
+        client._wallet_tokens[wallet1.address.lower()] = "tok"
+
+        rest_calls = {"n": 0}
+        gql_calls = {"n": 0}
+
+        async def slow_rest_post(url, json=None, headers=None):
+            rest_calls["n"] += 1
+            await asyncio.sleep(0.5)
+            resp = MagicMock()
+            resp.status_code = 409
+            resp.headers = {}
+            return resp
+
+        async def fast_gql_retry_then_ok(url, json=None, headers=None):
+            gql_calls["n"] += 1
+            await asyncio.sleep(0.01)
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.headers = {}
+            if gql_calls["n"] == 1:
+                resp.json = lambda: {
+                    "data": {"swap": {"actions": [], "errors": [{"__typename": "DropStageNotStartedError"}]}}
+                }
+            else:
+                resp.json = lambda: {
+                    "data": {
+                        "swap": {
+                            "actions": [{"transactionSubmissionData": {"to": "0x" + "4" * 40, "data": "0xdeadbeef", "value": "0"}}],
+                            "errors": [],
+                        }
+                    }
+                }
+            return resp
+
+        mock_wcl = AsyncMock()
+        mock_wcl.is_closed = False
+        mock_wcl.post = fast_gql_retry_then_ok
+        client._wallet_clients[wallet1.address.lower()] = mock_wcl
+
+        mock_rcl = AsyncMock()
+        mock_rcl.is_closed = False
+        mock_rcl.post = slow_rest_post
+        client._rest_client = mock_rcl
+
+        t0 = time.time()
+        act = await client.get_mint_action_hot(
+            coll, wallet1, 1, stage, max_attempts=3, retry_interval_ms=10, allow_hedging=False
+        )
+        elapsed = time.time() - t0
+        assert act.calldata == b"\xde\xad\xbe\xef"
+        assert elapsed < 0.15, f"Slow REST blocked fast GQL retries (took {elapsed:.3f}s)"
+        assert rest_calls["n"] == 1, f"Attempt 2 should skip slow REST during cooldown, got {rest_calls['n']}"
+        assert client._rest_rate_limited_until > time.time()
+
+        # Case 2: IP group size == 2 disables speculative hedging; group size == 1 waits 280ms
+        client2 = OpenSeaClient()  # 0 proxies -> both wallets share Direct IP
+        client2.assign_wallet_proxies([wallet1, wallet2])
+        assert client2.get_ip_group_size(wallet1.address) == 2
+
+        group2_calls = {"n": 0}
+
+        async def slow_300ms_gql(url, json=None, headers=None):
+            group2_calls["n"] += 1
+            await asyncio.sleep(0.30)
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.headers = {}
+            resp.json = lambda: {
+                "data": {
+                    "swap": {
+                        "actions": [{"transactionSubmissionData": {"to": "0x" + "5" * 40, "data": "0xcafe", "value": "0"}}],
+                        "errors": [],
+                    }
+                }
+            }
+            return resp
+
+        m_cl2 = AsyncMock()
+        m_cl2.is_closed = False
+        m_cl2.post = slow_300ms_gql
+        client2._wallet_clients[wallet1.address.lower()] = m_cl2
+        await client2.get_mint_action_hot(coll, wallet1, 1, stage, max_attempts=2)
+        assert group2_calls["n"] == 1, f"Expected no hedging when 2 wallets share an IP, got {group2_calls['n']}"
+
+        # Dedicated 1-wallet IP: 180ms GQL (<280ms threshold) sends only 1 request!
+        client1 = OpenSeaClient()
+        client1.assign_wallet_proxies([wallet1])
+        solo_calls = {"n": 0}
+
+        async def medium_180ms_gql(url, json=None, headers=None):
+            solo_calls["n"] += 1
+            await asyncio.sleep(0.18)
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.headers = {}
+            resp.json = lambda: {
+                "data": {
+                    "swap": {
+                        "actions": [{"transactionSubmissionData": {"to": "0x" + "5" * 40, "data": "0xbabe", "value": "0"}}],
+                        "errors": [],
+                    }
+                }
+            }
+            return resp
+
+        m_cl1 = AsyncMock()
+        m_cl1.is_closed = False
+        m_cl1.post = medium_180ms_gql
+        client1._wallet_clients[wallet1.address.lower()] = m_cl1
+        await client1.get_mint_action_hot(coll, wallet1, 1, stage, max_attempts=2)
+        assert solo_calls["n"] == 1, f"280ms threshold should prevent hedging on 180ms GQL, got {solo_calls['n']}"
+
+    asyncio.run(run_test())
+
+
+def test_broadcast_recovery_and_clean_rpc_host_errors():
+    """Verify 5th Robinhood RPC, secret-free [host] errors, and automatic base-fee bump recovery."""
+    from bot import TelegramBot
+    from minter.chain import ChainClient, GasFees
+    from minter.client import CollectionInfo, DropStage, MintAction
+    from minter.constants import CHAINS
+    from minter.engine import MintEngine, NonceTracker
+    from minter.wallet import WalletAccount, WalletManager
+
+    assert "https://rpc.mainnet.chain.robinhood.com" in CHAINS[4663]["extra_rpcs"]
+    NonceTracker.reset()
+
+    async def run_test():
+        # 1. Multi-RPC error strips secret API path to [host] & prefers gas/EVM reason over 429
+        secret_key = "SUPER_SECRET_ALCHEMY_TOKEN_999"
+        cl = ChainClient(
+            f"https://robinhood-mainnet.g.alchemy.com/v2/{secret_key}",
+            fallback_rpc_url="https://robinhood.drpc.org",
+            extra_rpcs=["https://rpc.mainnet.chain.robinhood.com"],
+        )
+        mock_http = AsyncMock()
+
+        async def err_post(url, json=None, headers=None):
+            resp = MagicMock()
+            if "alchemy.com" in url:
+                resp.status_code = 200
+                resp.json = lambda: {"error": {"code": -32000, "message": "max fee per gas less than block base fee"}}
+            elif "drpc.org" in url:
+                resp.status_code = 429
+                resp.json = lambda: {}
+            else:
+                resp.status_code = 503
+                resp.json = lambda: {}
+            return resp
+
+        mock_http.post = err_post
+        cl.get_client = AsyncMock(return_value=mock_http)
+
+        caught = ""
+        try:
+            await cl.broadcast_raw_transaction(b"\x02\x01\x02")
+        except RuntimeError as ex:
+            caught = str(ex)
+
+        assert secret_key not in caught, f"Secret API key leaked into error: {caught}"
+        assert "[robinhood-mainnet.g.alchemy.com]" in caught, f"Expected clean [host], got: {caught}"
+        assert "base fee" in caught.lower(), f"Expected real gas error preferred over 429, got: {caught}"
+
+        # Verify single rpc_request HTTP 429 also sanitizes to [host]
+        try:
+            await cl.rpc_request("eth_getBalance", ["0x0000000000000000000000000000000000000001", "latest"], use_fallback=True)
+        except RuntimeError as ex2:
+            assert secret_key not in str(ex2)
+            assert "[robinhood.drpc.org]" in str(ex2)
+
+        # 2. MintEngine auto-recovers from base-fee spike by re-signing & rebroadcasting (custom_gas_usd == 0)
+        cfg = AppConfig()
+        cfg.broadcast_lead_ms = 0
+        wallet = WalletAccount("0x" + "7" * 64, label="BURN2")
+        coll = CollectionInfo(
+            name="SpikeDrop", slug="spike-drop", contract_address="0x" + "3" * 40,
+            image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=10, max_supply=100, stages=[],
+        )
+        stage = DropStage(
+            uuid="s1", label="FCFS", stage_type="PRIVATE_SALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=int(time.time()) - 2, end_timestamp=int(time.time()) + 200,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+
+        mock_chain = MagicMock()
+        mock_chain.rpc_url = "https://robinhood-mainnet.g.alchemy.com/v2/secret"
+        mock_chain.fallback_rpc_url = ""
+        mock_chain.timeout_seconds = 5.0
+        mock_chain.get_chain_id = AsyncMock(return_value=4663)
+        mock_chain.get_balances_batch = AsyncMock(return_value={wallet.address: int(1e18)})
+        mock_chain.get_nonces_batch = AsyncMock(return_value={wallet.address: 4})
+        gas_calls = {"n": 0}
+
+        async def mock_gas_fees(**kwargs):
+            gas_calls["n"] += 1
+            if gas_calls["n"] <= 2:
+                return GasFees(20_000_000, 2_000_000, 27_000_000)
+            return GasFees(120_000_000, 50_000_000, 410_000_000)
+
+        mock_chain.get_gas_fees = mock_gas_fees
+        bcast_raws: list[bytes] = []
+
+        async def spike_then_ok(raw_bytes):
+            bcast_raws.append(raw_bytes)
+            if len(bcast_raws) == 1:
+                raise RuntimeError("max fee per gas less than block base fee [robinhood-mainnet.g.alchemy.com]")
+            return "0x" + "a" * 64
+
+        mock_chain.broadcast_raw_transaction = spike_then_ok
+        mock_chain.wait_for_receipt = AsyncMock(return_value=MagicMock(status=1, gas_used=130000, logs=[]))
+
+        mock_os = MagicMock()
+        mock_os.authenticate_all_wallets = AsyncMock()
+        mock_os.get_mint_action_hot = AsyncMock(
+            return_value=MintAction(target="0x" + "4" * 40, value=0, calldata=b"\x12\x34")
+        )
+
+        engine = MintEngine(cfg, mock_chain, mock_os)
+        results = await engine.execute_mint(coll, stage, [wallet], quantity_per_wallet=1, custom_gas_usd=0.0)
+        assert results[0].status == "SUCCESS", f"Expected spike recovery success, got {results[0].error_message}"
+        assert len(bcast_raws) == 2 and bcast_raws[0] != bcast_raws[1], "Expected re-signed tx on spike recovery"
+        assert gas_calls["n"] == 3, f"Expected balance + presign + 1 bump gas query, got {gas_calls['n']}"
+
+        # Also test pipeline_wallet path (T-0 calldata unlock after single_attempt probe fails)
+        NonceTracker.reset()
+        gas_calls["n"] = 0
+        bcast_raws.clear()
+        mock_chain.get_nonces_batch = AsyncMock(return_value={wallet.address: 4})
+
+        async def hot_after_t0(c, w, qty, stg, **kwargs):
+            if kwargs.get("single_attempt"):
+                raise RuntimeError("Waiting for T-0")
+            return MintAction(target="0x" + "4" * 40, value=0, calldata=b"\x56\x78")
+
+        mock_os.get_mint_action_hot = hot_after_t0
+        results_pipe = await engine.execute_mint(coll, stage, [wallet], quantity_per_wallet=1, custom_gas_usd=0.0)
+        assert results_pipe[0].status == "SUCCESS"
+        assert len(bcast_raws) == 2 and bcast_raws[0] != bcast_raws[1]
+        assert gas_calls["n"] == 3
+
+        # 3. With custom_gas_usd > 0, never exceed user's Dollar War budget and preserve clean 110-char summary error
+        NonceTracker.reset()
+        mock_chain.get_nonces_batch = AsyncMock(return_value={wallet.address: 5})
+        budget_gas_calls = {"n": 0}
+
+        async def capped_gas_fees(**kwargs):
+            budget_gas_calls["n"] += 1
+            return GasFees(20_000_000, 2_000_000, 27_000_000)
+
+        mock_chain.get_gas_fees = capped_gas_fees
+        mock_chain.broadcast_raw_transaction = AsyncMock(
+            side_effect=RuntimeError("max fee per gas less than block base fee [robinhood-mainnet.g.alchemy.com]")
+        )
+        res_capped = await engine.execute_mint(coll, stage, [wallet], quantity_per_wallet=1, custom_gas_usd=0.50)
+        assert res_capped[0].status == "FAILED"
+        assert budget_gas_calls["n"] == 2, f"Must not bump gas above Dollar War budget, got {budget_gas_calls['n']}"
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bcfg = AppConfig()
+            bcfg.telegram_bot_token = "fake:tok"
+            bcfg._config_path = str(tmp / "config.json")
+            bcfg.broadcast_lead_ms = 0
+            wm = WalletManager(str(tmp / "wallets.json"))
+            wm.add_wallet("0x" + "7" * 64, label="BURN2")
+            bot = TelegramBot(bcfg, wm)
+            bot.send_message = AsyncMock()
+            bot.edit_message = AsyncMock()
+            bot.chain = mock_chain
+            bot.opensea = mock_os
+            from minter.client import WalletEligibility
+            mock_chain.get_nonces_batch = AsyncMock(return_value={wallet.address: 6})
+            pub_stage = DropStage(
+                uuid="s_pub", label="Public", stage_type="PUBLIC_SALE", stage_index=0,
+                start_time="", end_time="", start_timestamp=int(time.time()) - 2, end_timestamp=int(time.time()) + 200,
+                max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+            )
+            sess = {
+                "collection": coll,
+                "selected_stage": pub_stage,
+                "quantity": 1,
+                "selected_wallets": [wallet],
+                "custom_gas_usd": 0.50,
+                "eligibility_cache": {(pub_stage.uuid, wallet.address): WalletEligibility(wallet.address, True, 1, 0, "ETH")},
+            }
+            await bot.handle_mint_launch(123, 77, session=sess)
+            all_msgs = [call.args[1] for call in bot.send_message.call_args_list if len(call.args) >= 2]
+            summary_msg = next(m for m in all_msgs if "Final Mint Results" in m)
+            assert "[robinhood-mainnet.g.alchemy.com]" in summary_msg, f"Truncated summary: {summary_msg}"
+
+    asyncio.run(run_test())
+
+
 if __name__ == "__main__":
+    test_slow_rest_does_not_block_gql_or_hedge_spam()
+    test_broadcast_recovery_and_clean_rpc_host_errors()
     test_no_duplicate_countdown_or_launch_messages()
     test_auto_transfer_minted_nfts_and_non_transferable()
     test_eligibility_retry_no_false_cache_and_refresh()

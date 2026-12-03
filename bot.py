@@ -761,7 +761,7 @@ class TelegramBot:
             elif t_status == "SKIPPED_SAME_WALLET":
                 line += "\n   📤 Transfer: Skipped (already in target wallet)"
             if r.error_message:
-                line += f"\n   Err: <i>{r.error_message[:60]}</i>"
+                line += f"\n   Err: <i>{r.error_message[:110]}</i>"
             summary_lines.append(line)
 
         await self.send_message(chat_id, "\n".join(summary_lines))

@@ -1086,18 +1086,21 @@ class OpenSeaClient:
         """Try official OpenSea API v2 drop mint endpoint; never blocks GQL fallback."""
         try:
             rest_cl = await self.get_rest_client(wallet.address)
-            resp = await rest_cl.post(
-                f"{OPENSEA_API_V2_URL}/drops/{collection.slug}/mint",
-                json={
-                    "minter": wallet.address,
-                    "quantity": current_q,
-                    "skip_balance_check": True,
-                },
-                headers={
-                    "accept": "application/json",
-                    "content-type": "application/json",
-                    "x-api-key": self.api_key,
-                },
+            resp = await asyncio.wait_for(
+                rest_cl.post(
+                    f"{OPENSEA_API_V2_URL}/drops/{collection.slug}/mint",
+                    json={
+                        "minter": wallet.address,
+                        "quantity": current_q,
+                        "skip_balance_check": True,
+                    },
+                    headers={
+                        "accept": "application/json",
+                        "content-type": "application/json",
+                        "x-api-key": self.api_key,
+                    },
+                ),
+                timeout=1.5,
             )
             if resp.status_code == 200:
                 payload = resp.json()
@@ -1125,8 +1128,9 @@ class OpenSeaClient:
                 self._rest_rate_limited_until = time.time() + cooldown
                 return ("unavailable", RuntimeError("OpenSea REST API 429 rate limited"), 0.0)
 
-            if resp.status_code in (401, 403):
-                self._rest_rate_limited_until = time.time() + 300.0
+            if resp.status_code in (400, 401, 403, 404, 405):
+                cooldown = 300.0 if resp.status_code in (401, 403) else 120.0
+                self._rest_rate_limited_until = time.time() + cooldown
                 return ("unavailable", RuntimeError(f"OpenSea REST API HTTP {resp.status_code}"), 0.0)
 
             if resp.status_code == 422:
@@ -1137,6 +1141,9 @@ class OpenSeaClient:
                 return ("unavailable", RuntimeError("REST 422"), 0.0)
 
             return ("unavailable", RuntimeError(f"OpenSea REST HTTP {resp.status_code}"), 0.0)
+        except asyncio.TimeoutError:
+            self._rest_rate_limited_until = max(self._rest_rate_limited_until, time.time() + 15.0)
+            return ("unavailable", RuntimeError("OpenSea REST API timeout"), 0.0)
         except Exception as ex:
             return ("unavailable", ex, 0.0)
 
@@ -1334,14 +1341,36 @@ class OpenSeaClient:
                         rest_res = res
 
                 if pending:
-                    rem_results = await asyncio.gather(*pending, return_exceptions=True)
-                    for pt, res in zip(pending, rem_results):
-                        if isinstance(res, tuple) and res[0] == "ok":
-                            return res
-                        if pt is gql_task and isinstance(res, tuple):
-                            gql_res = res
-                        elif pt is rest_task and isinstance(res, tuple):
-                            rest_res = res
+                    if gql_task in pending:
+                        rem_results = await asyncio.gather(*pending, return_exceptions=True)
+                        for pt, res in zip(pending, rem_results):
+                            if isinstance(res, tuple) and res[0] == "ok":
+                                return res
+                            if pt is gql_task and isinstance(res, tuple):
+                                gql_res = res
+                            elif pt is rest_task and isinstance(res, tuple):
+                                rest_res = res
+                    else:
+                        # GQL already responded with non-"ok" (e.g. DropStageNotStarted in ~25ms).
+                        # Give REST at most 25ms to beat it with "ok", otherwise cancel REST and cool
+                        # it down briefly so slow REST (~700ms) never stalls fast GQL retry polling.
+                        d_rest, p_rest = await asyncio.wait(pending, timeout=0.025)
+                        for t in d_rest:
+                            try:
+                                res = t.result()
+                            except Exception:
+                                res = None
+                            if isinstance(res, tuple) and res[0] == "ok":
+                                return res
+                            if isinstance(res, tuple):
+                                rest_res = res
+                        for pt in p_rest:
+                            pt.cancel()
+                        if p_rest:
+                            self._rest_rate_limited_until = max(
+                                self._rest_rate_limited_until, time.time() + 2.0
+                            )
+                            await asyncio.gather(*p_rest, return_exceptions=True)
 
                 status, payload, delay = gql_res or ("fallback_retry", RuntimeError("OpenSea unavailable"), 0.0)
                 if status != "decrement" and rest_res and rest_res[0] == "decrement" and cur_q > 1:
@@ -1353,7 +1382,7 @@ class OpenSeaClient:
                 )
 
         if allow_hedging is None:
-            enable_hedging = (not single_attempt) and (self.get_ip_group_size(wallet.address) <= 2)
+            enable_hedging = (not single_attempt) and (self.get_ip_group_size(wallet.address) == 1)
         else:
             enable_hedging = allow_hedging and (not single_attempt)
 
@@ -1361,7 +1390,7 @@ class OpenSeaClient:
         while attempt <= attempts:
             current_q = int(variables["toAssets"][0]["quantity"])
             now_ts = time.time()
-            # Only fire speculative hedged Task2 if IP group has headroom (<=2 wallets/IP) and Task1 >115ms
+            # Only fire speculative hedged Task2 when IP handles a single wallet and Task1 >280ms
             is_at_t0_window = (
                 enable_hedging
                 and attempt == 1
@@ -1372,7 +1401,7 @@ class OpenSeaClient:
 
             if is_at_t0_window:
                 task1 = asyncio.create_task(_query_once(1))
-                done, _ = await asyncio.wait({task1}, timeout=0.115)
+                done, _ = await asyncio.wait({task1}, timeout=0.280)
                 if task1 in done:
                     status, payload, delay = task1.result()
                 else:

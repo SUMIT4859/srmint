@@ -97,6 +97,7 @@ CHAINS = {
         "default_rpc": "https://rpc.mainnet.chain.robinhood.com",
         "fallback_rpc": "https://rpc.mainnet.chain.robinhood.com",
         "extra_rpcs": [
+            "https://rpc.mainnet.chain.robinhood.com",
             "https://robinhood.drpc.org",
             "https://robinhood-rpc.publicnode.com",
         ],
