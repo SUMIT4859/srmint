@@ -752,10 +752,23 @@ class TelegramBot:
             else:
                 breakdown = f"Direct SeaDrop (0ms OS) | {rpc_str} | {on_chain_str}"
             summary_lines.append(
-                f"⏱️ <b>Total Time Taken:</b> <b>{max_total_time:.2f}s</b> ({breakdown})\n"
+                f"⏱️ <b>Total Time Taken:</b> <b>{max_total_time:.2f}s</b> ({breakdown})"
             )
         else:
-            summary_lines.append("\n")
+            summary_lines.append("")
+
+        total_os_attempts = sum(getattr(r, "os_attempts", 0) for r in results)
+        total_os_429 = sum(getattr(r, "os_429s", 0) for r in results)
+        total_os_timeouts = sum(getattr(r, "os_timeouts", 0) for r in results)
+        total_os_not_started = sum(getattr(r, "os_not_started", 0) for r in results)
+        used_os = total_os_attempts > 0 or max((getattr(r, "calldata_time_ms", 0) for r in results), default=0) > 0
+        if used_os:
+            summary_lines.append(
+                f"OS attempts: {total_os_attempts}, 429s: {total_os_429}, "
+                f"timeouts: {total_os_timeouts}, NotStarted: {total_os_not_started}\n"
+            )
+        elif max_total_time > 0:
+            summary_lines[-1] = summary_lines[-1] + "\n"
 
         for r in results:
             icon = "✅" if r.status == "SUCCESS" else ("❌" if r.status == "FAILED" else "⚠️")
@@ -807,18 +820,22 @@ class TelegramBot:
             return
 
         addresses = [w.address for w in wallets]
-        # Query Robinhood Chain balances
-        rb_balances = await self.chain.get_balances_batch(addresses)
 
-        # Query Ink, Ethereum, Soneium, and Elysium balances concurrently
-        async def fetch_chain_balances(rpc: str, fallback: str) -> dict:
+        async def fetch_rb_balances() -> dict:
             try:
-                async with ChainClient(rpc, fallback_rpc_url=fallback, timeout_seconds=4.0) as cl:
-                    return await cl.get_balances_batch(addresses)
+                return await asyncio.wait_for(self.chain.get_balances_batch(addresses), timeout=2.0)
             except Exception:
                 return {}
 
-        ink_balances, eth_balances, soneium_balances, elysium_balances = await asyncio.gather(
+        async def fetch_chain_balances(rpc: str, fallback: str) -> dict:
+            try:
+                async with ChainClient(rpc, fallback_rpc_url=fallback, timeout_seconds=2.0) as cl:
+                    return await asyncio.wait_for(cl.get_balances_batch(addresses), timeout=2.0)
+            except Exception:
+                return {}
+
+        rb_balances, ink_balances, eth_balances, soneium_balances, elysium_balances = await asyncio.gather(
+            fetch_rb_balances(),
             fetch_chain_balances(self.config.ink_rpc_url, self.config.ink_fallback_rpc_url),
             fetch_chain_balances(self.config.eth_rpc_url, self.config.eth_fallback_rpc_url),
             fetch_chain_balances(self.config.soneium_rpc_url, self.config.soneium_fallback_rpc_url),

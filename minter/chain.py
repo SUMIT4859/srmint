@@ -294,20 +294,25 @@ class ChainClient:
         for i, addr in enumerate(addresses):
             buckets.setdefault(pool[i % len(pool)], []).append(addr)
 
-        async def _run_bucket(url: str, addrs: list[str]) -> None:
-            calls = [(method, [to_checksum_address(a), block_tag]) for a in addrs]
+        async def _run_chunk(url: str, chunk: list[str]) -> None:
+            calls = [(method, [to_checksum_address(a), block_tag]) for a in chunk]
             try:
                 raw_results = await self._batch_rpc(url, calls)
-                for a, raw in zip(addrs, raw_results):
+                for a, raw in zip(chunk, raw_results):
                     out[a] = int(raw, 16)
                 return
             except Exception:
                 # Fallback to per-wallet concurrent calls if provider rejects JSON-RPC batch arrays
-                fb_res = await asyncio.gather(*[single_fallback(a) for a in addrs], return_exceptions=True)
-                for a, res in zip(addrs, fb_res):
+                fb_res = await asyncio.gather(*[single_fallback(a) for a in chunk], return_exceptions=True)
+                for a, res in zip(chunk, fb_res):
                     out[a] = res
 
-        await asyncio.gather(*[_run_bucket(u, addrs) for u, addrs in buckets.items()])
+        chunk_tasks = [
+            _run_chunk(u, addrs[i : i + 10])
+            for u, addrs in buckets.items()
+            for i in range(0, len(addrs), 10)
+        ]
+        await asyncio.gather(*chunk_tasks)
         return out
 
     async def get_balance(self, address: str) -> int:

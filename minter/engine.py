@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -15,6 +16,7 @@ from .client import CollectionInfo, DropStage, MintAction, OpenSeaClient
 from .config import AppConfig
 from .constants import (
     GET_PUBLIC_DROP_SELECTOR,
+    GRAPHQL_URL,
     OPENSEA_SEADROP_ADDRESS,
     decode_seadrop_error,
     get_chain_info,
@@ -50,6 +52,12 @@ class WalletMintResult:
     transfer_tx_hashes: list[str] = field(default_factory=list)
     transfer_error: str = ""
     minted_tokens: list[Any] = field(default_factory=list)
+    os_attempts: int = 0
+    os_last_status: str = ""
+    os_ip: str = ""
+    os_429s: int = 0
+    os_timeouts: int = 0
+    os_not_started: int = 0
 
 
 class NonceTracker:
@@ -609,8 +617,14 @@ class MintEngine:
                     await notify(f"⏳ Calldata will unlock at T-0. Pipelined workers ready for {len(wallets_needing_t0)} wallet(s).")
 
             # 5. High-Precision Countdown to T-0 with RPC & OpenSea Pre-Warmup & Smart Lead Offset
+            needs_os_at_t0 = len(wallets_needing_t0) > 0
+            use_stage_gate = (
+                needs_os_at_t0
+                and len(wallets_needing_t0) > 1
+                and stage.start_timestamp > 0
+                and (target_start_ts - time.time()) > -1.5
+            )
             if target_start_ts > time.time():
-                needs_os_at_t0 = len(wallets_needing_t0) > 0
                 cfg_lead = max(0.0, self.config.broadcast_lead_ms / 1000.0)
                 if needs_os_at_t0:
                     # OpenSea unlocks allowlist calldata at T-0; 5ms lead avoids premature DropStageNotStarted errors
@@ -623,16 +637,35 @@ class MintEngine:
                     # Firing 30ms early lands in T-1s block and reverts with NotActive (0xd415a9ab).
                     lead_seconds = 0.0
                 target_broadcast_time = target_start_ts - lead_seconds
+                countdown_wake_time = (
+                    max(time.time(), target_start_ts - 0.20)
+                    if use_stage_gate and (target_start_ts - time.time()) > 0.05
+                    else target_broadcast_time
+                )
 
-                rem = target_broadcast_time - time.time()
+                rem = countdown_wake_time - time.time()
                 # Pulse warm ALL RPCs + OpenSea sockets once at T-2.5s so TLS/TCP streams stay hot (120s keepalive)
                 # while leaving >2s before T-0 so OpenSea's rate-limit window is 100% fresh!
-                if rem > 2.8:
-                    await asyncio.sleep(rem - 2.5)
+                if rem > 2.6:
+                    await asyncio.sleep(max(0.0, (target_broadcast_time - time.time()) - 2.5))
                     try:
                         os_cl = await self.opensea.get_client()
-                        w_clients = [await self.opensea.get_wallet_client(w.address) for w in wallets]
                         is_os_client = isinstance(self.opensea, OpenSeaClient)
+                        if is_os_client and wallets_needing_t0 and self.opensea.proxies:
+                            try:
+                                if not all(
+                                    s in self.opensea._slot_latency_ms or s in self.opensea._slot_failed
+                                    for s in self.opensea._active_ip_slots()
+                                ):
+                                    await self.opensea.benchmark_slot_latencies(force=False)
+                            except Exception:
+                                pass
+                            dropped_slow = self.opensea.rebalance_slow_slots_for_t0(
+                                wallets_needing_t0, max_warm_ms=150.0, max_per_ip=4
+                            )
+                            if dropped_slow:
+                                print(f"[T-2.5] Dropped slow IP slot(s) >150ms for T-0: {', '.join(dropped_slow)}")
+                        w_clients = [await self.opensea.get_wallet_client(w.address) for w in wallets]
                         gen_hdrs = (
                             self.opensea._get_headers(slug=collection.slug, include_api_key=False)
                             if is_os_client
@@ -655,6 +688,21 @@ class MintEngine:
                                 warm_coros.append(active_chain.rpc_request("eth_blockNumber", [], use_fallback=True))
                         if is_os_client and self.opensea.api_key and len(wallets_needing_t0) <= 2:
                             warm_coros.append(self.opensea.warmup_rest())
+                        if is_os_client and len(self.opensea._active_ip_slots()) > 1:
+                            warm_coros.append(self.opensea.warmup_hedge_clients(collection.slug))
+                        if needs_os_at_t0 and wallets_needing_t0:
+                            w0_warm = wallets_needing_t0[0]
+                            warm_coros.append(
+                                self.opensea.get_mint_action_hot(
+                                    collection,
+                                    w0_warm,
+                                    wallet_quantities.get(w0_warm.address, quantity_per_wallet),
+                                    stage,
+                                    max_attempts=1,
+                                    single_attempt=True,
+                                    **({"skip_rest": True} if is_os_client else {}),
+                                )
+                            )
                         for w, w_cl in zip(wallets, w_clients):
                             w_hdrs = (
                                 self.opensea._get_headers(w.address, slug=collection.slug, include_api_key=False)
@@ -666,7 +714,7 @@ class MintEngine:
                                 json={"query": "query KeepWarm { __typename }", "variables": {}},
                                 headers=w_hdrs,
                             ))
-                        await asyncio.gather(*warm_coros, return_exceptions=True)
+                        await asyncio.gather(*[c for c in warm_coros if inspect.isawaitable(c)], return_exceptions=True)
                     except Exception:
                         pass
 
@@ -677,10 +725,12 @@ class MintEngine:
                             r.status = "CANCELLED_BY_USER"
                             r.error_message = "Mint was cancelled by user"
                         return results
-                    rem_final = target_broadcast_time - time.time()
+                    rem_final = countdown_wake_time - time.time()
                     if rem_final <= 0:
                         break
                     await asyncio.sleep(min(0.005, max(0.001, rem_final - 0.002)))
+            else:
+                target_broadcast_time = time.time()
 
             if self._cancel_requested:
                 await notify("❌ Minting was cancelled by user before broadcast.")
@@ -718,9 +768,12 @@ class MintEngine:
                         if is_presigned:
                             print(f"[T-0] {w.label}: PreSigned | RPC={r.broadcast_time_ms}ms")
                         else:
+                            tries_val = r.os_attempts or os_tries
+                            last_st = r.os_last_status or "ok"
+                            ip_lbl = r.os_ip or "Direct"
                             print(
                                 f"[T-0] {w.label}: OS={r.calldata_time_ms}ms "
-                                f"(tries={os_tries}) | RPC={r.broadcast_time_ms}ms"
+                                f"(tries={tries_val}, last={last_st}, ip={ip_lbl}) | RPC={r.broadcast_time_ms}ms"
                             )
                         return
                     except Exception as ex:
@@ -800,6 +853,8 @@ class MintEngine:
                 r.error_message = f"Broadcast failed: {last_err}"
 
             async def broadcast_presigned(w_addr: str, raw_bytes: bytes) -> None:
+                if target_start_ts > 0 and time.time() < target_broadcast_time:
+                    await asyncio.sleep(max(0.0, target_broadcast_time - time.time()))
                 r = next(res for res in results if res.wallet.address == w_addr)
                 await _broadcast_with_recovery(
                     r,
@@ -811,35 +866,159 @@ class MintEngine:
                 )
 
             pipeline_sem = asyncio.Semaphore(25)
+            is_os_client_t0 = isinstance(self.opensea, OpenSeaClient)
+            has_multi_proxies_t0 = bool(getattr(self.opensea, "proxies", []))
             t0_slot_info = (
                 self.opensea.get_wallet_slot_indices(wallets_needing_t0, preserve_existing=True)
-                if isinstance(self.opensea, OpenSeaClient) and wallets_needing_t0
+                if is_os_client_t0 and wallets_needing_t0
                 else {w.address: (i, len(wallets_needing_t0)) for i, w in enumerate(wallets_needing_t0)}
             )
+
+            gate_event = asyncio.Event()
+            gate_result: dict[str, Any] = {
+                "act": None,
+                "elapsed_ms": 0,
+                "tries": 0,
+                "c429": 0,
+                "cto": 0,
+                "cns": 0,
+                "last_status": "",
+                "ip_label": "",
+                "fatal_err": None,
+                "wallet_err": None,
+            }
+
+            async def _run_t0_stage_gate() -> None:
+                gate_wallet = wallets_needing_t0[0]
+                gate_qty = wallet_quantities.get(gate_wallet.address, quantity_per_wallet)
+                t_gate_start = time.time()
+                gate_deadline = t_gate_start + 1.5
+                try:
+                    while time.time() < gate_deadline and not self._cancel_requested:
+                        os_gate_kw = (
+                            {"allow_hedging": False, "skip_rest": True}
+                            if is_os_client_t0
+                            else {}
+                        )
+                        try:
+                            act = await self.opensea.get_mint_action_hot(
+                                collection,
+                                gate_wallet,
+                                gate_qty,
+                                stage,
+                                max_attempts=1,
+                                retry_interval_ms=10,
+                                single_attempt=False,
+                                **os_gate_kw,
+                            )
+                            gate_result["tries"] += getattr(act, "attempts", 1)
+                            gate_result["c429"] += getattr(act, "count_429", 0)
+                            gate_result["cto"] += getattr(act, "count_timeouts", 0)
+                            gate_result["cns"] += getattr(act, "count_not_started", 0)
+                            gate_result["last_status"] = getattr(act, "last_status", "ok")
+                            gate_result["ip_label"] = getattr(act, "ip_label", "Direct")
+                            gate_result["elapsed_ms"] = int((time.time() - t_gate_start) * 1000)
+                            gate_result["act"] = act
+                            return
+                        except Exception as g_ex:
+                            gate_result["tries"] += getattr(g_ex, "attempts", 1)
+                            gate_result["c429"] += getattr(g_ex, "count_429", 0)
+                            gate_result["cto"] += getattr(g_ex, "count_timeouts", 0)
+                            gate_result["cns"] += getattr(g_ex, "count_not_started", 0)
+                            gate_result["last_status"] = getattr(g_ex, "last_status", "err")
+                            gate_result["ip_label"] = getattr(g_ex, "ip_label", "Direct")
+                            err_l = str(g_ex).lower()
+                            is_stage_fatal = (
+                                "supply pool exhausted" in err_l or "allocation limit reached" in err_l
+                            ) and time.time() >= target_start_ts
+                            is_wallet_fatal = (
+                                "not on the allowlist" in err_l or "not eligible" in err_l
+                            ) and stage.start_timestamp > 0 and time.time() >= (stage.start_timestamp + 8.0)
+                            if is_stage_fatal:
+                                gate_result["elapsed_ms"] = int((time.time() - t_gate_start) * 1000)
+                                gate_result["fatal_err"] = g_ex
+                                gate_result["wallet_err"] = g_ex
+                                return
+                            if is_wallet_fatal:
+                                gate_result["elapsed_ms"] = int((time.time() - t_gate_start) * 1000)
+                                gate_result["wallet_err"] = g_ex
+                                return
+                            await asyncio.sleep(0.008)
+                    gate_result["elapsed_ms"] = int((time.time() - t_gate_start) * 1000)
+                finally:
+                    gate_event.set()
 
             async def pipeline_wallet(idx: int, w: WalletAccount) -> None:
                 r = next(res for res in results if res.wallet.address == w.address)
                 w_qty = wallet_quantities.get(w.address, quantity_per_wallet)
 
+                if use_stage_gate:
+                    await gate_event.wait()
+                    if idx > 0 and gate_result["fatal_err"] is not None:
+                        r.status = "FAILED"
+                        r.error_message = str(gate_result["fatal_err"])
+                        return
+
                 s_idx, s_total = t0_slot_info.get(w.address, (0, 1))
-                # Smart Wave pacing ONLY when >4 wallets share the same IP (e.g. without proxies);
-                # with 5 proxies + Direct IP covering <=4 wallets/IP, all fire at exact 0ms!
+                # Smart Wave pacing when >4 wallets share an IP; micro-stagger 3rd/4th wallet (25ms) when <=4/IP
                 if s_total > 4 and s_idx >= 5:
                     wave_num = s_idx // 5
                     await asyncio.sleep(0.06 * wave_num)
+                elif s_total <= 4 and s_idx >= 2:
+                    await asyncio.sleep(0.025 * (s_idx - 1))
 
                 t_call_start = time.time()
-                async with pipeline_sem:
-                    try:
+                if use_stage_gate and idx == 0 and (
+                    gate_result["act"] is not None or gate_result["wallet_err"] is not None
+                ):
+                    if gate_result["wallet_err"] is not None:
+                        g_ex = gate_result["wallet_err"]
+                        r.calldata_time_ms = gate_result["elapsed_ms"]
+                        r.os_attempts = gate_result["tries"]
+                        r.os_last_status = gate_result["last_status"]
+                        r.os_ip = gate_result["ip_label"]
+                        r.os_429s = gate_result["c429"]
+                        r.os_timeouts = gate_result["cto"]
+                        r.os_not_started = gate_result["cns"]
+                        r.status = "FAILED"
+                        r.error_message = str(g_ex)
+                        print(
+                            f"[T-0] {w.label}: OS FAILED ({r.calldata_time_ms}ms, "
+                            f"tries={r.os_attempts}, last={r.os_last_status}, ip={r.os_ip}) -> {g_ex}"
+                        )
+                        if getattr(g_ex, "attempt_log", None):
+                            print(f"  [attempts] {w.label}: {g_ex.attempt_log}")
+                        return
+                    act = gate_result["act"]
+                    r.calldata_time_ms = gate_result["elapsed_ms"]
+                    r.os_attempts = gate_result["tries"]
+                    r.os_last_status = gate_result["last_status"]
+                    r.os_ip = gate_result["ip_label"]
+                    r.os_429s = gate_result["c429"]
+                    r.os_timeouts = gate_result["cto"]
+                    r.os_not_started = gate_result["cns"]
+                    actual_qty = act.quantity
+                    r.quantity = actual_qty
+                    wallet_quantities[w.address] = actual_qty
+                    if target_start_ts > 0 and time.time() < target_broadcast_time:
+                        await asyncio.sleep(min(0.20, max(0.0, target_broadcast_time - time.time())))
+                else:
+                    ip_sem = (
+                        self.opensea.get_ip_slot_semaphore(w.address, limit=2)
+                        if is_os_client_t0
+                        else None
+                    )
+
+                    async def _fetch_action() -> MintAction:
                         os_extra = (
                             {
-                                "allow_hedging": (s_total == 1),
+                                "allow_hedging": (has_multi_proxies_t0 or s_total == 1),
                                 "skip_rest": (len(wallets_needing_t0) > 2),
                             }
-                            if isinstance(self.opensea, OpenSeaClient)
+                            if is_os_client_t0
                             else {}
                         )
-                        act = await self.opensea.get_mint_action_hot(
+                        return await self.opensea.get_mint_action_hot(
                             collection,
                             w,
                             w_qty,
@@ -848,16 +1027,57 @@ class MintEngine:
                             retry_interval_ms=10,
                             **os_extra,
                         )
-                        r.calldata_time_ms = int((time.time() - t_call_start) * 1000)
-                        actual_qty = act.quantity
-                        r.quantity = actual_qty
-                        wallet_quantities[w.address] = actual_qty
-                    except Exception as ex:
-                        r.calldata_time_ms = int((time.time() - t_call_start) * 1000)
-                        r.status = "FAILED"
-                        r.error_message = str(ex)
-                        print(f"[T-0] {w.label}: OS FAILED ({r.calldata_time_ms}ms) -> {ex}")
-                        return
+
+                    async with pipeline_sem:
+                        try:
+                            if ip_sem is not None:
+                                async with ip_sem:
+                                    act = await _fetch_action()
+                            else:
+                                act = await _fetch_action()
+                            r.calldata_time_ms = int((time.time() - t_call_start) * 1000)
+                            r.os_attempts = getattr(act, "attempts", 1) + (
+                                gate_result["tries"] if (use_stage_gate and idx == 0) else 0
+                            )
+                            r.os_last_status = getattr(act, "last_status", "ok")
+                            r.os_ip = getattr(act, "ip_label", "Direct")
+                            r.os_429s = getattr(act, "count_429", 0) + (
+                                gate_result["c429"] if (use_stage_gate and idx == 0) else 0
+                            )
+                            r.os_timeouts = getattr(act, "count_timeouts", 0) + (
+                                gate_result["cto"] if (use_stage_gate and idx == 0) else 0
+                            )
+                            r.os_not_started = getattr(act, "count_not_started", 0) + (
+                                gate_result["cns"] if (use_stage_gate and idx == 0) else 0
+                            )
+                            actual_qty = act.quantity
+                            r.quantity = actual_qty
+                            wallet_quantities[w.address] = actual_qty
+                        except Exception as ex:
+                            r.calldata_time_ms = int((time.time() - t_call_start) * 1000)
+                            r.os_attempts = getattr(ex, "attempts", 1) + (
+                                gate_result["tries"] if (use_stage_gate and idx == 0) else 0
+                            )
+                            r.os_last_status = getattr(ex, "last_status", "err")
+                            r.os_ip = getattr(ex, "ip_label", "Direct")
+                            r.os_429s = getattr(ex, "count_429", 0) + (
+                                gate_result["c429"] if (use_stage_gate and idx == 0) else 0
+                            )
+                            r.os_timeouts = getattr(ex, "count_timeouts", 0) + (
+                                gate_result["cto"] if (use_stage_gate and idx == 0) else 0
+                            )
+                            r.os_not_started = getattr(ex, "count_not_started", 0) + (
+                                gate_result["cns"] if (use_stage_gate and idx == 0) else 0
+                            )
+                            r.status = "FAILED"
+                            r.error_message = str(ex)
+                            print(
+                                f"[T-0] {w.label}: OS FAILED ({r.calldata_time_ms}ms, "
+                                f"tries={r.os_attempts}, last={r.os_last_status}, ip={r.os_ip}) -> {ex}"
+                            )
+                            if getattr(ex, "attempt_log", None):
+                                print(f"  [attempts] {w.label}: {ex.attempt_log}")
+                            return
 
                 # Safety Net: Price Guard checks per-wallet
                 if expected_price_wei == 0 and act.value > 0:
@@ -901,8 +1121,10 @@ class MintEngine:
                     os_tries=getattr(act, "attempts", 1),
                 )
 
-            # Dispatch all tasks concurrently
+            # Dispatch gate + presigned + T-0 pipeline tasks concurrently
             dispatch_tasks = []
+            if use_stage_gate:
+                dispatch_tasks.append(_run_t0_stage_gate())
             for w_addr, raw_bytes in prepared_tx_map.items():
                 dispatch_tasks.append(broadcast_presigned(w_addr, raw_bytes))
             for idx, w in enumerate(wallets_needing_t0):

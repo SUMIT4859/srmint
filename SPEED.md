@@ -36,3 +36,29 @@ Code optimizations eliminate redundant round-trips and serialization stalls, **b
 - **Runtime overhead:** Python + `httpx` still has interpreter & TLS/HTTP parsing overhead (`~5–20ms`) compared to a single static Rust/Go binary (`Zyper`).
 - **Network & RPC quality:** Broadcast-to-sequencer propagation and RPC node congestion depend strictly on geographic proximity (`us-east-1`) and private RPC throughput/tier.
 - **On-chain inclusion:** RPC submission time != block inclusion time; under contested FCFS drops, validators/sequencers prioritize higher effective priority fees (`Gas War` / `max_priority_fee_gwei`), which trades higher gas spend for faster inclusion.
+
+---
+
+## BitForge VI Post-Mortem & OpenSea T-0 Improvements (`S1`–`S7`)
+
+Live evidence from **BitForge VI** (Robinhood 4663, 21 wallets, 6 IPs):
+- `Total Time Taken: 9.91s` (`OpenSea: 9824ms` avg `2942ms` | `RPC: 496ms` avg `358ms` | `On-chain: 0.06s` avg `0.04s`)
+- `Result: 16 SUCCESS / 5 FAILED` (`Stage supply pool exhausted / allocation limit reached on OpenSea`)
+- Why `/doctor` showed `21–47ms` while mint OpenSea averaged `2.94s`: `/doctor` measures lightweight `__typename` keepalives, whereas `MintActionTimelineQuery` executes server-side allocation & swap simulation under T-0 launch load.
+
+### OpenSea Fixes Applied
+
+| # | Problem Observed | Change Applied |
+|---|---|---|
+| **S1** | All wallets needing T-0 calldata fired heavy `MintActionTimelineQuery` bursts at once before stage unlock. | **Single-wallet T-0 stage gate (`minter/engine.py`):** Polls `wallets_needing_t0[0]` every `~8ms` starting at `start_ts - 0.2s` (up to `1.5s` timeout), holding `wallets_needing_t0[1:]` on `asyncio.Event` until `"ok"` (fires all in parallel), stage-wide fatal error (fails fast), or timeout fallback. Keeps T-10 single probe unchanged. |
+| **S2** | Hedging turned off whenever `>1` wallet shared an IP (all 21 wallets on 6 IPs had hedging disabled). | **Cross-IP hedging (`minter/client.py`, `minter/engine.py`):** Whenever `>=2` IP slots exist, any T-0 wallet delayed past `75ms` fires 1 speculative 2nd request on a **different** healthy IP slot via `_hedge_clients` (`<=2` concurrent calls per wallet). Legacy `5ms` solo-IP behavior is preserved when `proxies=[]` and `group_size==1`. |
+| **S3** | `4.5s` per-attempt timeout and `0.45–0.60s` backoff loops burned up to `9.8s`, and sold-out retries waited 5 attempts. | **Strict T-0 budgets (`minter/client.py`):** Inside `[start-1.0, start+1.5]`, per-attempt GQL timeout is `1.0s`, `429`/`5xx` delays are capped at `<=100ms`, total per-wallet T-0 budget is capped at `2.0s`, and `InsufficientMintsRemainingError` / allocation exhaustion fails after `2` attempts once `now >= start_timestamp`. |
+| **S4** | `T-2.5s` only ran `KeepWarm` (`__typename`), and `proxy_fallback` always ran full SIWE nonce+verify. | **Real GQL warmup & JWT reuse (`minter/engine.py`, `minter/client.py`):** Fires one `MintActionTimelineQuery` (`single_attempt=True, skip_rest=True`) warmup on Wallet #1 at `T-2.5s` plus warms alternate hedge HTTP/2 sockets. Checks JWT `exp` before re-authenticating on `proxy_fallback`; invalidates tokens only on HTTP `401`/`403`. |
+| **S5** | Unbounded burst per IP and slow `>150ms` proxies risked queuing; `403` cooloff pushed sibling wallets to Direct. | **Per-IP concurrency & slot pruning (`minter/client.py`, `minter/engine.py`):** Enforces per-IP `asyncio.Semaphore(2)` (loop-safe) with `25ms` micro-stagger on 3rd/4th wallet (`<=4/IP`), keeps `0.06 * wave_num` for `>4/IP`, drops `>150ms` proxies at `T-2.5s` onto fastest slots (`<=4/IP`), and isolates `proxy_fallback` strictly to the single affected wallet. |
+| **S6** | No visibility into which attempt, HTTP code, or proxy caused `9.8s` OpenSea waits. | **Per-attempt OpenSea telemetry (`minter/client.py`, `minter/engine.py`, `bot.py`):** Logs `[T-0] {label}: OS={ms}ms (tries={n}, last={status}, ip={ip}) | RPC={ms}ms`, prints full attempt tuple trace on failures, and adds `OS attempts: X, 429s: Y, timeouts: Z, NotStarted: W` to the Telegram final summary when OpenSea was used. |
+| **S7** | Consecutive GQL `429` throttling had no escape valve during tight T-0 windows. | **Emergency REST race (`minter/client.py`):** Fires REST v2 once (`25ms` non-blocking race window) per wallet inside T-0 if GQL returns `429` / rate-limited twice in a row (and `api_key` is configured). |
+| **UX** | `/wallets` queried Robinhood sequentially before 4 other chains with unchunked 21-item RPC batches and 4s timeouts. | **Fast parallel `/wallets` (`bot.py`, `minter/chain.py`):** Chunks `_spread_batch_hex_reads` to `<=10` addresses per parallel `_batch_rpc` request and runs all 5 chains concurrently in one `asyncio.gather` capped at `2.0s` per chain. |
+
+### Honest Limits at OpenSea Allowlist T-0
+- OpenSea's `MintActionTimelineQuery` runtime is controlled by OpenSea servers and varies under heavy drop load; code eliminates client stalls and hung sockets (`<=2.0s` cap), **not** server-side OpenSea capacity limits.
+- Public SeaDrop stages (`mintPublic` / `0x161ac21f`) bypass OpenSea at T-0 completely and remain unaffected (`0ms` OpenSea).
