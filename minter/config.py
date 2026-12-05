@@ -91,15 +91,15 @@ class AppConfig:
     elysium_rpc_url: str = "https://rpc.elysium.kinetiq.xyz"
     elysium_fallback_rpc_url: str = "https://rpc-live.elysp.com"
     gas_limit: int = 250000
-    fee_multiplier: float = 1.25
-    scheduled_fee_multiplier: float = 2.0
-    max_priority_fee_gwei: float = 0.002
+    fee_multiplier: float = 3.0
+    scheduled_fee_multiplier: float = 4.0
+    max_priority_fee_gwei: float = 0.05
     broadcast_lead_ms: int = 80
     wallets_file: str = "wallets.json"
     proxies_file: str = "proxies.txt"
-    opensea_timeout_ms: int = 10000
+    opensea_timeout_ms: int = 5000
     max_retry_attempts: int = 30
-    retry_interval_ms: int = 250
+    retry_interval_ms: int = 10
     session_heartbeat_interval_seconds: int = 25
     opensea_api_key: str = ""
     extra_broadcast_rpcs: list[str] = field(default_factory=list)

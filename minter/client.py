@@ -1326,7 +1326,16 @@ class OpenSeaClient:
             send_key_on_gql = (not has_proxy) and (not self.proxies) and (not skip_rest)
             headers = self._get_headers(wallet.address, collection.slug, include_api_key=send_key_on_gql)
             cur_q = int(variables["toAssets"][0]["quantity"])
-            use_rest = (not skip_rest) and bool(self.api_key) and time.time() >= self._rest_rate_limited_until
+            now_t0 = time.time()
+            _at_t0 = bool(stage.start_timestamp) and (
+                stage.start_timestamp - 1.0 <= now_t0 <= stage.start_timestamp + 1.5
+            )
+            use_rest = (
+                (not skip_rest)
+                and (not _at_t0)
+                and bool(self.api_key)
+                and now_t0 >= self._rest_rate_limited_until
+            )
 
             if use_rest:
                 gql_task = asyncio.create_task(
@@ -1403,7 +1412,7 @@ class OpenSeaClient:
         while attempt <= attempts:
             current_q = int(variables["toAssets"][0]["quantity"])
             now_ts = time.time()
-            # Only fire speculative hedged Task2 when IP handles a single wallet and Task1 >280ms
+            # Only fire speculative hedged Task2 when IP handles a single wallet and Task1 >5ms
             is_at_t0_window = (
                 enable_hedging
                 and attempt == 1
@@ -1414,7 +1423,7 @@ class OpenSeaClient:
 
             if is_at_t0_window:
                 task1 = asyncio.create_task(_query_once(1))
-                done, _ = await asyncio.wait({task1}, timeout=0.280)
+                done, _ = await asyncio.wait({task1}, timeout=0.005)
                 if task1 in done:
                     status, payload, delay = task1.result()
                 else:

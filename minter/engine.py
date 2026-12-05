@@ -429,7 +429,8 @@ class MintEngine:
                         pass
 
                 if use_direct_seadrop:
-                    # Direct on-chain SeaDrop mintPublic: zero API delay, instant 100% pre-signed!
+                    # Direct on-chain SeaDrop mintPublic: collect specs and sign all wallets in parallel
+                    tx_specs: list[tuple[WalletAccount, int, int, bytes, dict[str, Any]]] = []
                     for w in wallets:
                         w_qty = wallet_quantities.get(w.address, quantity_per_wallet)
                         cdata = encode_public_mint(
@@ -451,7 +452,12 @@ class MintEngine:
                             "value": val,
                             "data": cdata,
                         }
-                        raw_bytes, tx_hash = w.sign_transaction(tx_dict)
+                        tx_specs.append((w, w_qty, val, cdata, tx_dict))
+
+                    signed_results = await asyncio.gather(
+                        *(asyncio.to_thread(spec[0].sign_transaction, spec[4]) for spec in tx_specs)
+                    )
+                    for (w, w_qty, val, cdata, _), (raw_bytes, tx_hash) in zip(tx_specs, signed_results):
                         prepared_tx_map[w.address] = raw_bytes
                         prepared_tx_meta[w.address] = (OPENSEA_SEADROP_ADDRESS, val, cdata)
                         for r in results:
@@ -546,7 +552,7 @@ class MintEngine:
                             "value": act_res.value,
                             "data": act_res.calldata,
                         }
-                        raw_bytes, tx_hash = w.sign_transaction(tx_dict)
+                        raw_bytes, tx_hash = await asyncio.to_thread(w.sign_transaction, tx_dict)
                         prepared_tx_map[w.address] = raw_bytes
                         prepared_tx_meta[w.address] = (
                             to_checksum_address(act_res.target),
@@ -674,7 +680,7 @@ class MintEngine:
                     rem_final = target_broadcast_time - time.time()
                     if rem_final <= 0:
                         break
-                    await asyncio.sleep(min(0.01, max(0.001, rem_final - 0.002)))
+                    await asyncio.sleep(min(0.005, max(0.001, rem_final - 0.002)))
 
             if self._cancel_requested:
                 await notify("❌ Minting was cancelled by user before broadcast.")
@@ -876,7 +882,7 @@ class MintEngine:
                     "value": act.value,
                     "data": act.calldata,
                 }
-                raw_bytes, tx_hash = w.sign_transaction(tx_dict)
+                raw_bytes, tx_hash = await asyncio.to_thread(w.sign_transaction, tx_dict)
                 prepared_tx_meta[w.address] = (
                     to_checksum_address(act.target),
                     act.value,
@@ -950,7 +956,7 @@ class MintEngine:
                 w_idx = wallet_idx_map.get(r.wallet.address, 0)
                 for r_try in range(2):
                     try:
-                        rec = await active_chain.wait_for_receipt(r.tx_hash, timeout_seconds=30.0, poll_interval=0.15)
+                        rec = await active_chain.wait_for_receipt(r.tx_hash, timeout_seconds=30.0, poll_interval=0.05)
                         r.confirm_time_seconds = round(time.time() - t0, 2)
                         r.total_time_seconds = round(time.time() - broadcast_start, 2)
                         if rec and not isinstance(rec, Exception):

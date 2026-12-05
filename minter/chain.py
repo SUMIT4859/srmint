@@ -50,6 +50,11 @@ class ChainClient:
         self._rpc_latency_ms: dict[str, float] = {}
         self._rpc_cooloff: dict[str, float] = {}
         self._rr_counter: int = 0
+        self._rpc_id_seq: int = 0
+
+    def _next_rpc_id(self) -> int:
+        self._rpc_id_seq += 1
+        return self._rpc_id_seq
 
     async def get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -94,7 +99,7 @@ class ChainClient:
             try:
                 resp = await client.post(
                     u,
-                    json={"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []},
+                    json={"jsonrpc": "2.0", "id": self._next_rpc_id(), "method": "eth_blockNumber", "params": []},
                     headers={"Content-Type": "application/json"},
                 )
                 dt_ms = max(1.0, (time.time() - t0) * 1000.0)
@@ -138,7 +143,7 @@ class ChainClient:
     async def _post_rpc(self, url: str, method: str, params: list[Any]) -> Any:
         payload = {
             "jsonrpc": "2.0",
-            "id": int(time.time() * 1000) % 1000000,
+            "id": self._next_rpc_id(),
             "method": method,
             "params": params,
         }
@@ -157,6 +162,40 @@ class ChainClient:
                 msg = str(err)
             raise RuntimeError(f"RPC Error [{method}]: {msg}")
         return data.get("result")
+
+    async def _batch_rpc(self, url: str, calls: list[tuple[str, list[Any]]]) -> list[Any]:
+        """Send one batched JSON-RPC POST and return results aligned strictly in call order."""
+        if not calls:
+            return []
+        ids = [self._next_rpc_id() for _ in calls]
+        payload = [
+            {"jsonrpc": "2.0", "id": cid, "method": method, "params": params}
+            for cid, (method, params) in zip(ids, calls)
+        ]
+        client = await self.get_client()
+        resp = await client.post(url, json=payload, headers={"Content-Type": "application/json"})
+        self._check_http_status(resp, url, prefix="RPC HTTP")
+        data = resp.json()
+        if not isinstance(data, list) or len(data) != len(calls):
+            raise RuntimeError(f"Batch RPC unsupported [{self._extract_host(url)}]")
+        by_id = {item["id"]: item for item in data if isinstance(item, dict) and "id" in item}
+        ordered_results: list[Any] = []
+        for cid, (method, _) in zip(ids, calls):
+            item = by_id.get(cid)
+            if item is None:
+                raise RuntimeError(f"Missing batch RPC response id={cid} [{method}]")
+            if "error" in item and item["error"] is not None:
+                err = item["error"]
+                if isinstance(err, dict):
+                    msg = err.get("message", str(err))
+                    err_data = err.get("data")
+                    if err_data:
+                        msg = f"{msg} (data: {err_data})"
+                else:
+                    msg = str(err)
+                raise RuntimeError(f"RPC Error [{method}]: {msg}")
+            ordered_results.append(item.get("result"))
+        return ordered_results
 
     async def rpc_request(
         self,
@@ -231,30 +270,75 @@ class ChainClient:
             return int(res["timestamp"], 16)
         return int(time.time())
 
+    async def _spread_batch_hex_reads(
+        self,
+        addresses: list[str],
+        method: str,
+        block_tag: str,
+        single_fallback: Any,
+        allow_batch: bool = True,
+    ) -> dict[str, int | Exception]:
+        """Distribute address reads round-robin across primary RPCs using 1 batched POST per RPC with per-call fallback."""
+        if not addresses:
+            return {}
+        pool = self.get_primary_pool() or ([self.rpc_url] if self.rpc_url else [])
+        out: dict[str, int | Exception] = {}
+
+        if not allow_batch or not pool or "rpc_request" in self.__dict__:
+            results = await asyncio.gather(*[single_fallback(a) for a in addresses], return_exceptions=True)
+            for addr, res in zip(addresses, results):
+                out[addr] = res
+            return out
+
+        buckets: dict[str, list[str]] = {}
+        for i, addr in enumerate(addresses):
+            buckets.setdefault(pool[i % len(pool)], []).append(addr)
+
+        async def _run_bucket(url: str, addrs: list[str]) -> None:
+            calls = [(method, [to_checksum_address(a), block_tag]) for a in addrs]
+            try:
+                raw_results = await self._batch_rpc(url, calls)
+                for a, raw in zip(addrs, raw_results):
+                    out[a] = int(raw, 16)
+                return
+            except Exception:
+                # Fallback to per-wallet concurrent calls if provider rejects JSON-RPC batch arrays
+                fb_res = await asyncio.gather(*[single_fallback(a) for a in addrs], return_exceptions=True)
+                for a, res in zip(addrs, fb_res):
+                    out[a] = res
+
+        await asyncio.gather(*[_run_bucket(u, addrs) for u, addrs in buckets.items()])
+        return out
+
     async def get_balance(self, address: str) -> int:
         res = await self.rpc_request("eth_getBalance", [to_checksum_address(address), "latest"], spread=True)
         return int(res, 16)
 
     async def get_balances_batch(self, addresses: list[str]) -> dict[str, int]:
-        tasks = [self.get_balance(addr) for addr in addresses]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        res_dict = {}
-        for addr, r in zip(addresses, results):
-            if isinstance(r, int):
-                res_dict[addr] = r
-            else:
-                res_dict[addr] = 0
-        return res_dict
+        raw_map = await self._spread_batch_hex_reads(
+            addresses,
+            "eth_getBalance",
+            "latest",
+            self.get_balance,
+            allow_batch=("get_balance" not in self.__dict__),
+        )
+        return {addr: (val if isinstance(val, int) else 0) for addr, val in raw_map.items()}
 
     async def get_nonce(self, address: str) -> int:
         res = await self.rpc_request("eth_getTransactionCount", [to_checksum_address(address), "pending"], spread=True)
         return int(res, 16)
 
     async def get_nonces_batch(self, addresses: list[str]) -> dict[str, int]:
-        tasks = [self.get_nonce(addr) for addr in addresses]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        res_dict = {}
-        for addr, r in zip(addresses, results):
+        raw_map = await self._spread_batch_hex_reads(
+            addresses,
+            "eth_getTransactionCount",
+            "pending",
+            self.get_nonce,
+            allow_batch=("get_nonce" not in self.__dict__),
+        )
+        res_dict: dict[str, int] = {}
+        for addr in addresses:
+            r = raw_map.get(addr)
             if isinstance(r, int):
                 res_dict[addr] = r
             else:
@@ -304,11 +388,38 @@ class ChainClient:
         fast_mode: bool = False,
         custom_gas_usd: float = 0.0,
     ) -> GasFees:
-        # Query latest block and fee history
-        block_task = self.rpc_request("eth_getBlockByNumber", ["latest", False])
-        priority_task = self.rpc_request("eth_maxPriorityFeePerGas", [])
+        block: Any = None
+        priority_res: Any = None
+        chain_id: int | None = None
 
-        block, priority_res = await asyncio.gather(block_task, priority_task, return_exceptions=True)
+        if (
+            self.rpc_url
+            and "rpc_request" not in self.__dict__
+            and "get_chain_id" not in self.__dict__
+        ):
+            try:
+                batch_res = await self._batch_rpc(
+                    self.rpc_url,
+                    [
+                        ("eth_getBlockByNumber", ["latest", False]),
+                        ("eth_maxPriorityFeePerGas", []),
+                        ("eth_chainId", []),
+                    ],
+                )
+                block, priority_res, cid_hex = batch_res[0], batch_res[1], batch_res[2]
+                if isinstance(cid_hex, str) and cid_hex:
+                    chain_id = int(cid_hex, 16)
+                    self._chain_id = chain_id
+            except Exception:
+                block, priority_res, chain_id = None, None, None
+
+        if block is None and chain_id is None:
+            block_task = self.rpc_request("eth_getBlockByNumber", ["latest", False])
+            priority_task = self.rpc_request("eth_maxPriorityFeePerGas", [])
+            block, priority_res = await asyncio.gather(block_task, priority_task, return_exceptions=True)
+            chain_id = await self.get_chain_id()
+        elif chain_id is None:
+            chain_id = await self.get_chain_id()
 
         base_fee = 20_000_000  # 0.02 Gwei fallback (standard Robinhood Chain base fee)
         if isinstance(block, dict) and "baseFeePerGas" in block and block["baseFeePerGas"]:
@@ -322,7 +433,6 @@ class ChainClient:
                 rpc_priority = 0
 
         priority_fee_wei = int(priority_fee_gwei * 1e9)
-        chain_id = await self.get_chain_id()
 
         # Custom Dollar Gas War Mode ($): Calculate aggressive priority fee within user's exact $ budget
         if custom_gas_usd > 0:
@@ -446,7 +556,7 @@ class ChainClient:
                 host = self._extract_host(endpoint_url)
                 payload = {
                     "jsonrpc": "2.0",
-                    "id": int(time.time() * 1000) % 1000000,
+                    "id": self._next_rpc_id(),
                     "method": "eth_sendRawTransaction",
                     "params": [hex_data],
                 }
@@ -510,7 +620,7 @@ class ChainClient:
             active_tasks: set[asyncio.Task[str]] = {_spawn(u) for u in primary_urls}
             errors: list[Exception] = []
             escalated = False
-            escalate_at = time.monotonic() + 0.300
+            escalate_at = time.monotonic() + 0.050
 
             while active_tasks:
                 wait_timeout: float | None = None

@@ -2932,7 +2932,7 @@ def test_no_duplicate_countdown_or_launch_messages():
 
 
 def test_slow_rest_does_not_block_gql_or_hedge_spam():
-    """Verify slow REST (~500ms) never stalls fast GQL retries and hedging waits 280ms only on 1-wallet IPs."""
+    """Verify tight T-0 window skips slow REST, outside T-0 slow REST cancels safely, and 1-wallet IPs hedge after 5ms."""
     from minter.client import CollectionInfo, DropStage, OpenSeaClient
     from minter.wallet import WalletAccount
 
@@ -2942,14 +2942,8 @@ def test_slow_rest_does_not_block_gql_or_hedge_spam():
         name="SpeedDrop", slug="speed-drop", contract_address="0x" + "2" * 40,
         image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=10, max_supply=100, stages=[],
     )
-    stage = DropStage(
-        uuid="s1", label="FCFS", stage_type="PRIVATE_SALE", stage_index=0,
-        start_time="", end_time="", start_timestamp=int(time.time()) - 1, end_timestamp=int(time.time()) + 100,
-        max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
-    )
 
     async def run_test():
-        # Case 1: Slow REST (0.5s) + GQL DropStageNotStarted on attempt 1 -> attempt 2 OK in <0.12s
         client = OpenSeaClient(api_key="os_speed_key")
         client._authenticated_wallets.add(wallet1.address.lower())
         client._wallet_tokens[wallet1.address.lower()] = "tok"
@@ -2971,7 +2965,7 @@ def test_slow_rest_does_not_block_gql_or_hedge_spam():
             resp = MagicMock()
             resp.status_code = 200
             resp.headers = {}
-            if gql_calls["n"] == 1:
+            if gql_calls["n"] % 2 == 1:
                 resp.json = lambda: {
                     "data": {"swap": {"actions": [], "errors": [{"__typename": "DropStageNotStartedError"}]}}
                 }
@@ -2996,26 +2990,47 @@ def test_slow_rest_does_not_block_gql_or_hedge_spam():
         mock_rcl.post = slow_rest_post
         client._rest_client = mock_rcl
 
-        t0 = time.time()
-        act = await client.get_mint_action_hot(
-            coll, wallet1, 1, stage, max_attempts=3, retry_interval_ms=10, allow_hedging=False
+        # Case 1a: Inside tight T-0 window [start-1.0, start+1.5] -> REST skipped completely (0ms stall)
+        t0_stage = DropStage(
+            uuid="s1", label="FCFS", stage_type="PRIVATE_SALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=int(time.time()), end_timestamp=int(time.time()) + 100,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
         )
-        elapsed = time.time() - t0
+        t0_a = time.time()
+        act_t0 = await client.get_mint_action_hot(
+            coll, wallet1, 1, t0_stage, max_attempts=3, retry_interval_ms=10, allow_hedging=False
+        )
+        assert act_t0.calldata == b"\xde\xad\xbe\xef"
+        assert rest_calls["n"] == 0, f"Tight T-0 window should skip REST completely, got {rest_calls['n']}"
+        assert (time.time() - t0_a) < 0.10
+
+        # Case 1b: Outside T-0 window (already-live drop start-5s) -> slow REST (0.5s) never blocks GQL
+        gql_calls["n"] = 0
+        live_stage = DropStage(
+            uuid="s1_live", label="FCFS", stage_type="PRIVATE_SALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=int(time.time()) - 5, end_timestamp=int(time.time()) + 100,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+        t0_b = time.time()
+        act = await client.get_mint_action_hot(
+            coll, wallet1, 1, live_stage, max_attempts=3, retry_interval_ms=10, allow_hedging=False
+        )
+        elapsed = time.time() - t0_b
         assert act.calldata == b"\xde\xad\xbe\xef"
         assert elapsed < 0.15, f"Slow REST blocked fast GQL retries (took {elapsed:.3f}s)"
         assert rest_calls["n"] == 1, f"Attempt 2 should skip slow REST during cooldown, got {rest_calls['n']}"
         assert client._rest_rate_limited_until > time.time()
 
-        # Case 2: IP group size == 2 disables speculative hedging; group size == 1 waits 280ms
+        # Case 2: IP group size == 2 disables hedging; dedicated 1-wallet IP hedges after 5ms
         client2 = OpenSeaClient()  # 0 proxies -> both wallets share Direct IP
         client2.assign_wallet_proxies([wallet1, wallet2])
         assert client2.get_ip_group_size(wallet1.address) == 2
 
         group2_calls = {"n": 0}
 
-        async def slow_300ms_gql(url, json=None, headers=None):
+        async def slow_40ms_gql(url, json=None, headers=None):
             group2_calls["n"] += 1
-            await asyncio.sleep(0.30)
+            await asyncio.sleep(0.04)
             resp = MagicMock()
             resp.status_code = 200
             resp.headers = {}
@@ -3031,19 +3046,19 @@ def test_slow_rest_does_not_block_gql_or_hedge_spam():
 
         m_cl2 = AsyncMock()
         m_cl2.is_closed = False
-        m_cl2.post = slow_300ms_gql
+        m_cl2.post = slow_40ms_gql
         client2._wallet_clients[wallet1.address.lower()] = m_cl2
-        await client2.get_mint_action_hot(coll, wallet1, 1, stage, max_attempts=2)
+        await client2.get_mint_action_hot(coll, wallet1, 1, t0_stage, max_attempts=2)
         assert group2_calls["n"] == 1, f"Expected no hedging when 2 wallets share an IP, got {group2_calls['n']}"
 
-        # Dedicated 1-wallet IP: 180ms GQL (<280ms threshold) sends only 1 request!
+        # Dedicated 1-wallet IP: 2ms GQL (<5ms) sends 1 request; 30ms GQL (>5ms) triggers 5ms hedge (2 requests)
         client1 = OpenSeaClient()
         client1.assign_wallet_proxies([wallet1])
-        solo_calls = {"n": 0}
+        solo_fast_calls = {"n": 0}
 
-        async def medium_180ms_gql(url, json=None, headers=None):
-            solo_calls["n"] += 1
-            await asyncio.sleep(0.18)
+        async def fast_1ms_gql(url, json=None, headers=None):
+            solo_fast_calls["n"] += 1
+            await asyncio.sleep(0.001)
             resp = MagicMock()
             resp.status_code = 200
             resp.headers = {}
@@ -3059,10 +3074,32 @@ def test_slow_rest_does_not_block_gql_or_hedge_spam():
 
         m_cl1 = AsyncMock()
         m_cl1.is_closed = False
-        m_cl1.post = medium_180ms_gql
+        m_cl1.post = fast_1ms_gql
         client1._wallet_clients[wallet1.address.lower()] = m_cl1
-        await client1.get_mint_action_hot(coll, wallet1, 1, stage, max_attempts=2)
-        assert solo_calls["n"] == 1, f"280ms threshold should prevent hedging on 180ms GQL, got {solo_calls['n']}"
+        await client1.get_mint_action_hot(coll, wallet1, 1, t0_stage, max_attempts=2)
+        assert solo_fast_calls["n"] == 1, f"Expected single request when <5ms, got {solo_fast_calls['n']}"
+
+        solo_slow_calls = {"n": 0}
+
+        async def slow_30ms_gql(url, json=None, headers=None):
+            solo_slow_calls["n"] += 1
+            await asyncio.sleep(0.03)
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.headers = {}
+            resp.json = lambda: {
+                "data": {
+                    "swap": {
+                        "actions": [{"transactionSubmissionData": {"to": "0x" + "5" * 40, "data": "0xf00d", "value": "0"}}],
+                        "errors": [],
+                    }
+                }
+            }
+            return resp
+
+        m_cl1.post = slow_30ms_gql
+        await client1.get_mint_action_hot(coll, wallet1, 1, t0_stage, max_attempts=2)
+        assert solo_slow_calls["n"] == 2, f"Expected 5ms hedging to fire Task2 on 30ms GQL, got {solo_slow_calls['n']}"
 
     asyncio.run(run_test())
 
@@ -3371,9 +3408,57 @@ def test_four_robinhood_rpc_config_and_parallel_sharding():
         res_stall = await cl.broadcast_raw_transaction(b"\x02\x03", wallet_index=0)
         stall_elapsed = time.time() - t1
         assert res_stall == "0x" + "3" * 64
-        assert stall_elapsed < 0.50, f"300ms stall escalation took too long ({stall_elapsed:.3f}s)"
+        assert stall_elapsed < 0.18, f"50ms stall escalation should resolve <0.18s, took {stall_elapsed:.3f}s"
 
-        # Case 4: get_nonces_batch spreads reads round-robin across all 4 primary RPCs instead of slamming rpc1 only
+        # Case 4: Batched JSON-RPC (S1): 15 wallets split across 4 RPCs take 4 batched POSTs + monotonic IDs + out-of-order match!
+        batch_urls: list[str] = []
+        seen_ids: list[int] = []
+        cl._rpc_cooloff.clear()
+
+        async def batch_ok_post(url, json=None, headers=None):
+            batch_urls.append(url)
+            assert isinstance(json, list), f"Expected JSON-RPC batch list, got {type(json)}"
+            resp = MagicMock()
+            resp.status_code = 200
+            # Return reversed order to verify ID-based reordering + exact per-address mapping!
+            out_items = []
+            for req in reversed(json):
+                seen_ids.append(req["id"])
+                if req["method"] == "eth_getTransactionCount":
+                    addr_num = int(req["params"][0], 16)
+                    out_items.append({"jsonrpc": "2.0", "id": req["id"], "result": hex(addr_num)})
+                elif req["method"] == "eth_getBalance":
+                    addr_num = int(req["params"][0], 16)
+                    out_items.append({"jsonrpc": "2.0", "id": req["id"], "result": hex(addr_num * 1000)})
+                elif req["method"] == "eth_getBlockByNumber":
+                    out_items.append({"jsonrpc": "2.0", "id": req["id"], "result": {"baseFeePerGas": hex(20_000_000)}})
+                elif req["method"] == "eth_maxPriorityFeePerGas":
+                    out_items.append({"jsonrpc": "2.0", "id": req["id"], "result": hex(2_000_000)})
+                elif req["method"] == "eth_chainId":
+                    out_items.append({"jsonrpc": "2.0", "id": req["id"], "result": hex(4663)})
+            resp.json = lambda items=out_items: items
+            return resp
+
+        mock_http.post = batch_ok_post
+        addrs_15 = [f"0x{i:040x}" for i in range(1, 16)]
+        batched_nonces = await cl.get_nonces_batch(addrs_15)
+        assert len(batch_urls) == 4 and set(batch_urls) == set(rpcs)
+        for idx, a in enumerate(addrs_15, start=1):
+            assert batched_nonces[a] == idx
+
+        batch_urls.clear()
+        batched_bals = await cl.get_balances_batch(addrs_15)
+        assert len(batch_urls) == 4 and set(batch_urls) == set(rpcs)
+        for idx, a in enumerate(addrs_15, start=1):
+            assert batched_bals[a] == idx * 1000
+
+        batch_urls.clear()
+        gas_f = await cl.get_gas_fees(fee_multiplier=3.0, priority_fee_gwei=0.05)
+        assert len(batch_urls) == 1, f"get_gas_fees should use 1 batch POST, got {len(batch_urls)}"
+        assert cl._chain_id == 4663 and gas_f.max_fee_per_gas >= 60_000_000
+        assert len(seen_ids) == len(set(seen_ids)), "Batch RPC request IDs must be unique/monotonic"
+
+        # Case 5: Batch fallback when RPC returns single non-list dict -> spreads per-wallet across all 4 RPCs
         read_urls: list[str] = []
         cl._rpc_cooloff.clear()
 
@@ -3389,6 +3474,43 @@ def test_four_robinhood_rpc_config_and_parallel_sharding():
         nonces_res = await cl.get_nonces_batch(addrs)
         assert len(nonces_res) == 8
         assert len(set(read_urls)) == 4, f"Expected all 4 RPCs used for spread nonce reads, got {read_urls}"
+
+        # Case 6 (S3): Parallel Public mint signs each wallet with its OWN distinct private key (no closure bug!)
+        from eth_account import Account
+        from minter.client import CollectionInfo, DropStage
+        from minter.engine import MintEngine, NonceTracker
+        from minter.wallet import WalletAccount
+
+        NonceTracker.reset()
+        p_wallets = [WalletAccount("0x" + f"{i:064x}", label=f"PW{i}") for i in range(1, 6)]
+        p_stage = DropStage(
+            uuid="pub_s3", label="Public", stage_type="PUBLIC_SALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=int(time.time()) - 5, end_timestamp=int(time.time()) + 300,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+        p_coll = CollectionInfo(
+            name="ParSign", slug="par-sign", contract_address="0x" + "7" * 40,
+            image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=0, max_supply=100, stages=[p_stage],
+        )
+        m_ch = MagicMock()
+        m_ch.rpc_url = "https://rpc.example.com"
+        m_ch.fallback_rpc_url = ""
+        m_ch.timeout_seconds = 5.0
+        m_ch.get_chain_id = AsyncMock(return_value=4663)
+        m_ch.get_balances_batch = AsyncMock(return_value={w.address: int(1e18) for w in p_wallets})
+        m_ch.get_nonces_batch = AsyncMock(return_value={w.address: i for i, w in enumerate(p_wallets)})
+        m_ch.get_gas_fees = AsyncMock(return_value=ChainClient("x") and __import__("minter.chain", fromlist=["GasFees"]).GasFees(20_000_000, 50_000_000, 110_000_000))
+        captured_raws: list[bytes] = []
+        m_ch.broadcast_raw_transaction = AsyncMock(side_effect=lambda raw, **kw: captured_raws.append(raw) or "0x" + "a" * 64)
+        m_ch.wait_for_receipt = AsyncMock(return_value=MagicMock(status=1, gas_used=120000, logs=[]))
+        m_os = MagicMock()
+        m_os.start_heartbeat = MagicMock()
+        m_os.stop_heartbeat = MagicMock()
+        eng = MintEngine(AppConfig(), m_ch, m_os)
+        p_res = await eng.execute_mint(p_coll, p_stage, p_wallets, quantity_per_wallet=1)
+        assert all(r.status == "SUCCESS" for r in p_res)
+        recovered_addrs = {Account.recover_transaction(raw).lower() for raw in captured_raws}
+        assert recovered_addrs == {w.address.lower() for w in p_wallets}, "Parallel sign must use each wallet's own key"
 
     asyncio.run(run_test())
 

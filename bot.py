@@ -1769,4 +1769,10 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
+    try:
+        import uvloop  # type: ignore
+
+        uvloop.install()
+    except Exception:
+        pass
     asyncio.run(main())
