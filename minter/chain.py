@@ -36,15 +36,20 @@ class ChainClient:
         sequencer_url: str = "",
         timeout_seconds: float = 8.0,
         extra_rpcs: list[str] | None = None,
+        primary_rpcs: list[str] | None = None,
     ) -> None:
-        self.rpc_url = rpc_url
-        self.fallback_rpc_url = fallback_rpc_url
-        self.sequencer_url = sequencer_url
+        self.rpc_url = (rpc_url or "").strip()
+        self.fallback_rpc_url = (fallback_rpc_url or "").strip()
+        self.sequencer_url = (sequencer_url or "").strip()
         self.timeout_seconds = timeout_seconds
-        self.extra_rpcs = [r for r in (extra_rpcs or []) if r]
+        self.extra_rpcs = [r.strip() for r in (extra_rpcs or []) if r and r.strip()]
+        self.primary_rpcs = [r.strip() for r in (primary_rpcs or []) if r and r.strip()]
         self._client: httpx.AsyncClient | None = None
         self._chain_id: int | None = None
         self._eth_price_cache: tuple[float, float] = (0.0, 0.0)  # (price_usd, cached_at_timestamp)
+        self._rpc_latency_ms: dict[str, float] = {}
+        self._rpc_cooloff: dict[str, float] = {}
+        self._rr_counter: int = 0
 
     async def get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -56,29 +61,56 @@ class ChainClient:
             )
         return self._client
 
+    def get_primary_pool(self) -> list[str]:
+        """Return deduplicated user-configured primary/dedicated RPC endpoints, healthy first."""
+        pool: list[str] = []
+        for u in [self.rpc_url, self.fallback_rpc_url] + self.primary_rpcs:
+            if u and u not in pool:
+                pool.append(u)
+        now = time.time()
+        healthy = [u for u in pool if now >= self._rpc_cooloff.get(u, 0.0)]
+        ordered = healthy if healthy else pool
+        if self._rpc_latency_ms and len(ordered) > 1:
+            return sorted(ordered, key=lambda u: (0 if u in healthy else 1, self._rpc_latency_ms.get(u, 500.0)))
+        return ordered
+
     def get_all_rpc_endpoints(self) -> list[str]:
         endpoints: list[str] = []
-        for u in [self.rpc_url, self.fallback_rpc_url] + self.extra_rpcs:
+        for u in [self.rpc_url, self.fallback_rpc_url] + self.primary_rpcs + self.extra_rpcs:
             if u and u not in endpoints:
                 endpoints.append(u)
         return endpoints
 
-    async def warmup_all_rpcs(self) -> None:
-        """Pre-warm TLS/TCP sockets on Primary, Fallback, and all Extra RPCs concurrently."""
+    async def warmup_all_rpcs(self, sockets_per_rpc: int = 4) -> None:
+        """Pre-warm multiple parallel HTTP/1.1 TLS sockets per RPC and measure baseline RTTs."""
         endpoints = self.get_all_rpc_endpoints()
+        if not endpoints:
+            return
         client = await self.get_client()
+        sock_count = max(1, min(6, int(sockets_per_rpc)))
 
         async def _ping(u: str) -> None:
+            t0 = time.time()
             try:
-                await client.post(
+                resp = await client.post(
                     u,
                     json={"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []},
                     headers={"Content-Type": "application/json"},
                 )
+                dt_ms = max(1.0, (time.time() - t0) * 1000.0)
+                status = getattr(resp, "status_code", 200)
+                if isinstance(status, int) and status in (429, 500, 502, 503, 504):
+                    self._rpc_cooloff[u] = time.time() + 10.0
+                elif not isinstance(status, int) or status < 400:
+                    prev = self._rpc_latency_ms.get(u)
+                    self._rpc_latency_ms[u] = dt_ms if prev is None else min(prev, dt_ms)
+                    self._rpc_cooloff.pop(u, None)
             except Exception:
-                pass
+                self._rpc_cooloff[u] = time.time() + 10.0
 
-        await asyncio.gather(*[_ping(u) for u in endpoints], return_exceptions=True)
+        # Ping each endpoint concurrently across `sock_count` parallel HTTP/1.1 connections
+        coros = [_ping(u) for _ in range(sock_count) for u in endpoints]
+        await asyncio.gather(*coros, return_exceptions=True)
 
     async def close(self) -> None:
         if self._client and not self._client.is_closed:
@@ -103,8 +135,7 @@ class ChainClient:
         else:
             resp.raise_for_status()
 
-    async def rpc_request(self, method: str, params: list[Any], use_fallback: bool = False) -> Any:
-        url = self.fallback_rpc_url if (use_fallback and self.fallback_rpc_url) else self.rpc_url
+    async def _post_rpc(self, url: str, method: str, params: list[Any]) -> Any:
         payload = {
             "jsonrpc": "2.0",
             "id": int(time.time() * 1000) % 1000000,
@@ -112,26 +143,76 @@ class ChainClient:
             "params": params,
         }
         client = await self.get_client()
-        try:
-            resp = await client.post(url, json=payload, headers={"Content-Type": "application/json"})
-            self._check_http_status(resp, url, prefix="RPC HTTP")
-            data = resp.json()
-            if "error" in data:
-                err = data["error"]
-                if isinstance(err, dict):
-                    msg = err.get("message", str(err))
-                    err_data = err.get("data")
-                    if err_data:
-                        msg = f"{msg} (data: {err_data})"
-                else:
-                    msg = str(err)
-                raise RuntimeError(f"RPC Error [{method}]: {msg}")
-            return data.get("result")
-        except Exception as e:
-            # Try fallback once if distinct fallback endpoint is configured
-            if not use_fallback and self.fallback_rpc_url and self.fallback_rpc_url != self.rpc_url:
-                return await self.rpc_request(method, params, use_fallback=True)
-            raise e
+        resp = await client.post(url, json=payload, headers={"Content-Type": "application/json"})
+        self._check_http_status(resp, url, prefix="RPC HTTP")
+        data = resp.json()
+        if "error" in data:
+            err = data["error"]
+            if isinstance(err, dict):
+                msg = err.get("message", str(err))
+                err_data = err.get("data")
+                if err_data:
+                    msg = f"{msg} (data: {err_data})"
+            else:
+                msg = str(err)
+            raise RuntimeError(f"RPC Error [{method}]: {msg}")
+        return data.get("result")
+
+    async def rpc_request(
+        self,
+        method: str,
+        params: list[Any],
+        use_fallback: bool = False,
+        spread: bool = False,
+    ) -> Any:
+        if use_fallback and self.fallback_rpc_url:
+            return await self._post_rpc(self.fallback_rpc_url, method, params)
+
+        all_endpoints = self.get_all_rpc_endpoints()
+        now = time.time()
+        if spread and len(all_endpoints) > 1:
+            pool = self.get_primary_pool()
+            if len(pool) <= 1:
+                healthy_all = [u for u in all_endpoints if now >= self._rpc_cooloff.get(u, 0.0)]
+                pool = healthy_all or all_endpoints
+            start = self._rr_counter % len(pool)
+            self._rr_counter += 1
+            rotated_primary = pool[start:] + pool[:start]
+            rest = [u for u in all_endpoints if u not in rotated_primary and now >= self._rpc_cooloff.get(u, 0.0)]
+            candidates = rotated_primary + rest
+        else:
+            candidates = [self.rpc_url]
+            if self.fallback_rpc_url and self.fallback_rpc_url != self.rpc_url:
+                candidates.append(self.fallback_rpc_url)
+            for u in all_endpoints:
+                if u not in candidates and now >= self._rpc_cooloff.get(u, 0.0):
+                    candidates.append(u)
+            if not candidates[0] and len(candidates) > 1:
+                candidates = candidates[1:]
+
+        last_err: Exception | None = None
+        for idx, url in enumerate(candidates):
+            try:
+                return await self._post_rpc(url, method, params)
+            except Exception as e:
+                last_err = e
+                err_lower = str(e).lower()
+                # Do not retry deterministic EVM contract reverts on eth_call across extra endpoints
+                if f"rpc error [{method.lower()}]" in err_lower and (
+                    "revert" in err_lower or "execution" in err_lower
+                ):
+                    raise e
+                is_transient = any(
+                    k in err_lower
+                    for k in ("429", "http 50", "timeout", "timed out", "connect", "network", "reset")
+                )
+                if is_transient:
+                    self._rpc_cooloff[url] = time.time() + 10.0
+                if idx == 0 and not spread and len(candidates) <= 2 and not self.fallback_rpc_url:
+                    raise e
+        if last_err is not None:
+            raise last_err
+        raise RuntimeError(f"RPC Error [{method}]: No RPC endpoints configured")
 
     async def get_chain_id(self) -> int:
         if self._chain_id is not None:
@@ -151,7 +232,7 @@ class ChainClient:
         return int(time.time())
 
     async def get_balance(self, address: str) -> int:
-        res = await self.rpc_request("eth_getBalance", [to_checksum_address(address), "latest"])
+        res = await self.rpc_request("eth_getBalance", [to_checksum_address(address), "latest"], spread=True)
         return int(res, 16)
 
     async def get_balances_batch(self, addresses: list[str]) -> dict[str, int]:
@@ -166,7 +247,7 @@ class ChainClient:
         return res_dict
 
     async def get_nonce(self, address: str) -> int:
-        res = await self.rpc_request("eth_getTransactionCount", [to_checksum_address(address), "pending"])
+        res = await self.rpc_request("eth_getTransactionCount", [to_checksum_address(address), "pending"], spread=True)
         return int(res, 16)
 
     async def get_nonces_batch(self, addresses: list[str]) -> dict[str, int]:
@@ -346,13 +427,21 @@ class ChainClient:
             pass
         return default_gas
 
-    async def broadcast_raw_transaction(self, raw_tx: bytes) -> str:
+    async def broadcast_raw_transaction(self, raw_tx: bytes, wallet_index: int | None = None) -> str:
         hex_data = f"0x{raw_tx.hex()}"
+        all_endpoints = self.get_all_rpc_endpoints()
 
-        # Race primary RPC, fallback RPC, and any configured extra RPCs in parallel (Multi-RPC Shotgun Broadcast).
-        endpoints = self.get_all_rpc_endpoints()
+        if len(all_endpoints) > 1:
+            benign_markers = (
+                "already known",
+                "known transaction",
+                "nonce too low",
+                "transaction already imported",
+                "tx already in pool",
+                "already imported",
+                "replacement transaction underpriced",
+            )
 
-        if len(endpoints) > 1:
             async def send_to(endpoint_url: str) -> str:
                 host = self._extract_host(endpoint_url)
                 payload = {
@@ -362,50 +451,98 @@ class ChainClient:
                     "params": [hex_data],
                 }
                 client = await self.get_client()
-                resp = await client.post(endpoint_url, json=payload, headers={"Content-Type": "application/json"})
-                self._check_http_status(resp, endpoint_url, prefix="HTTP")
-                data = resp.json()
-                if "error" in data:
-                    err = data["error"]
-                    msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
-                    err_str = msg.lower()
-                    if any(k in err_str for k in (
-                        "already known", "known transaction", "nonce too low",
-                        "transaction already imported", "tx already in pool",
-                        "already imported", "replacement transaction underpriced",
-                    )):
-                        return f"broadcasted ({msg})"
-                    raise RuntimeError(f"{msg} [{host}]")
-                res = data.get("result")
-                if not res:
-                    raise RuntimeError(f"Empty result [{host}]")
-                return res
-
-            tasks = [asyncio.create_task(send_to(u)) for u in endpoints]
-            for t in tasks:
-                t.add_done_callback(lambda t_done: t_done.exception() if not t_done.cancelled() else None)
-
-            errors: list[Exception] = []
-            for fut in asyncio.as_completed(tasks):
+                t_send = time.time()
                 try:
-                    res = await fut
-                    if res:
-                        # Cancel slower endpoint immediately to keep HTTP sockets clean
-                        for t in tasks:
-                            if not t.done():
-                                t.cancel()
-                        return res
+                    resp = await client.post(endpoint_url, json=payload, headers={"Content-Type": "application/json"})
+                    self._check_http_status(resp, endpoint_url, prefix="HTTP")
+                    dt_ms = max(1.0, (time.time() - t_send) * 1000.0)
+                    data = resp.json()
+                    if "error" in data:
+                        err = data["error"]
+                        msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+                        err_str = msg.lower()
+                        if any(k in err_str for k in benign_markers):
+                            self._rpc_latency_ms[endpoint_url] = dt_ms
+                            self._rpc_cooloff.pop(endpoint_url, None)
+                            return f"broadcasted ({msg})"
+                        raise RuntimeError(f"{msg} [{host}]")
+                    res = data.get("result")
+                    if not res:
+                        raise RuntimeError(f"Empty result [{host}]")
+                    self._rpc_latency_ms[endpoint_url] = dt_ms
+                    self._rpc_cooloff.pop(endpoint_url, None)
+                    return res
                 except Exception as ex:
-                    errors.append(ex)
+                    el = str(ex).lower()
+                    if any(t in el for t in ("429", "http 50", "timeout", "timed out", "connect", "reset")):
+                        self._rpc_cooloff[endpoint_url] = time.time() + 10.0
+                    raise
 
-            # Check if any response was benign (already in mempool)
+            now = time.time()
+            healthy_all = [u for u in all_endpoints if now >= self._rpc_cooloff.get(u, 0.0)] or list(all_endpoints)
+            primary_pool = self.get_primary_pool()
+
+            if wallet_index is not None:
+                if len(primary_pool) >= 3:
+                    # Sharded Dual-RPC Mode: each wallet fires a rotated independent pair of 2 fast RPCs
+                    n_p = len(primary_pool)
+                    shard_a = primary_pool[wallet_index % n_p]
+                    shard_b = primary_pool[(wallet_index + 1) % n_p]
+                    primary_urls = [shard_a] + ([shard_b] if shard_b != shard_a else [])
+                    fallback_urls = [u for u in healthy_all if u not in primary_urls]
+                elif len(healthy_all) >= 4:
+                    extra_pool = [u for u in healthy_all if u not in primary_pool]
+                    rotated = [extra_pool[wallet_index % len(extra_pool)]] if extra_pool else []
+                    primary_urls = list(primary_pool) + rotated
+                    fallback_urls = [u for u in healthy_all if u not in primary_urls]
+                else:
+                    primary_urls = healthy_all
+                    fallback_urls = [u for u in all_endpoints if u not in primary_urls]
+            else:
+                primary_urls = list(all_endpoints)
+                fallback_urls = []
+
+            def _spawn(u: str) -> asyncio.Task[str]:
+                t = asyncio.create_task(send_to(u))
+                t.add_done_callback(lambda td: td.exception() if not td.cancelled() else None)
+                return t
+
+            active_tasks: set[asyncio.Task[str]] = {_spawn(u) for u in primary_urls}
+            errors: list[Exception] = []
+            escalated = False
+            escalate_at = time.monotonic() + 0.300
+
+            while active_tasks:
+                wait_timeout: float | None = None
+                if fallback_urls and not escalated:
+                    wait_timeout = max(0.01, escalate_at - time.monotonic())
+                done, pending = await asyncio.wait(
+                    active_tasks,
+                    timeout=wait_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+
+                for t in done:
+                    try:
+                        res = t.result()
+                        if res:
+                            for pt in pending:
+                                pt.cancel()
+                            if pending:
+                                await asyncio.gather(*pending, return_exceptions=True)
+                            return res
+                    except Exception as ex:
+                        errors.append(ex)
+
+                active_tasks = set(pending)
+                if fallback_urls and not escalated and (not active_tasks or time.monotonic() >= escalate_at):
+                    escalated = True
+                    for fu in fallback_urls:
+                        active_tasks.add(_spawn(fu))
+
             for err in errors:
                 err_str = str(err).lower()
-                if any(k in err_str for k in (
-                    "already known", "known transaction", "nonce too low",
-                    "transaction already imported", "tx already in pool",
-                    "already imported", "replacement transaction underpriced",
-                )):
+                if any(k in err_str for k in benign_markers):
                     return f"broadcasted ({err})"
 
             if errors:
@@ -424,13 +561,12 @@ class ChainClient:
         except Exception as e:
             err_str = str(e).lower()
             if "already known" in err_str or "nonce too low" in err_str:
-                # Still consider sent
                 return f"broadcasted ({e})"
             raise e
 
     async def broadcast_batch(self, raw_txs: list[bytes]) -> list[str]:
         """Broadcast transactions from multiple wallets concurrently in parallel!"""
-        tasks = [self.broadcast_raw_transaction(raw) for raw in raw_txs]
+        tasks = [self.broadcast_raw_transaction(raw, wallet_index=i) for i, raw in enumerate(raw_txs)]
         return await asyncio.gather(*tasks)
 
     async def wait_for_receipt(
@@ -442,7 +578,7 @@ class ChainClient:
         start_time = time.time()
         while time.time() - start_time < timeout_seconds:
             try:
-                res = await self.rpc_request("eth_getTransactionReceipt", [tx_hash])
+                res = await self.rpc_request("eth_getTransactionReceipt", [tx_hash], spread=True)
                 if res and isinstance(res, dict) and res.get("blockNumber") is not None:
                     return TransactionReceipt(
                         transaction_hash=tx_hash,

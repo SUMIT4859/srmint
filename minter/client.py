@@ -465,15 +465,20 @@ class OpenSeaClient:
             except Exception:
                 pass
 
-    def _get_headers(self, wallet_address: str | None = None, slug: str | None = None) -> dict[str, str]:
-        """Construct standard OpenSea API headers including auth token and API key if available."""
+    def _get_headers(
+        self,
+        wallet_address: str | None = None,
+        slug: str | None = None,
+        include_api_key: bool = True,
+    ) -> dict[str, str]:
+        """Construct standard OpenSea API headers including auth token and optional API key."""
         headers = {
             "accept": "application/json",
             "origin": SITE_URL,
             "referer": f"{SITE_URL}/collection/{slug}" if slug else f"{SITE_URL}/",
             "x-app-id": APP_ID,
         }
-        if self.api_key:
+        if include_api_key and self.api_key:
             headers["x-api-key"] = self.api_key
         if wallet_address:
             token = self._wallet_tokens.get(wallet_address.lower())
@@ -713,7 +718,7 @@ class OpenSeaClient:
                     client.post(
                         GRAPHQL_URL,
                         json={"query": "query KeepAlive { __typename }", "variables": {}},
-                        headers=self._get_headers(slug=slug),
+                        headers=self._get_headers(slug=slug, include_api_key=False),
                     )
                 ]
                 # Also pulse each wallet client to keep their HTTP/2 multiplexed streams alive!
@@ -723,7 +728,7 @@ class OpenSeaClient:
                         w_cl.post(
                             GRAPHQL_URL,
                             json={"query": "query KeepAlive { __typename }", "variables": {}},
-                            headers=self._get_headers(w.address, slug=slug),
+                            headers=self._get_headers(w.address, slug=slug, include_api_key=False),
                         )
                     )
                 if self.api_key:
@@ -957,7 +962,7 @@ class OpenSeaClient:
                 "origin": SITE_URL,
                 "referer": f"{SITE_URL}/collection/{slug}",
             }
-            if self.api_key:
+            if self.api_key and not assigned_proxy and not self.proxies:
                 headers["x-api-key"] = self.api_key
 
             try:
@@ -1175,15 +1180,15 @@ class OpenSeaClient:
                 retry_after_hdr = resp.headers.get("retry-after")
                 if retry_after_hdr:
                     try:
-                        delay = min(0.85, max(0.05, float(retry_after_hdr)))
+                        delay = min(0.30, max(0.06, float(retry_after_hdr) * 0.25))
                     except ValueError:
-                        delay = 0.08 + random.uniform(0.01, 0.02)
+                        delay = 0.075 + random.uniform(0.01, 0.02)
                 else:
-                    delay = min(1.0, 0.06 * (1.4 ** attempt) + random.uniform(0.01, 0.02))
+                    delay = min(0.45, 0.045 * (1.35 ** attempt) + random.uniform(0.01, 0.02))
                 return ("retry", RuntimeError(f"OpenSea: Rate Limited (HTTP 429), backing off {delay:.2f}s"), delay)
 
             if resp.status_code != 200:
-                delay = min(1.0, 0.06 * (1.3 ** attempt) + random.uniform(0.01, 0.02))
+                delay = min(0.60, 0.05 * (1.3 ** attempt) + random.uniform(0.01, 0.02))
                 return ("retry", RuntimeError(f"OpenSea HTTP {resp.status_code}"), delay)
 
             resp_json = resp.json()
@@ -1198,11 +1203,11 @@ class OpenSeaClient:
                     if retry_after_hdr:
                         try:
                             ra_val = float(retry_after_hdr)
-                            delay = min(0.65, max(0.06, ra_val * 0.30))
+                            delay = min(0.30, max(0.05, ra_val * 0.20))
                         except ValueError:
-                            delay = min(0.65, 0.08 * (1.4 ** attempt) + random.uniform(0.01, 0.03))
+                            delay = min(0.45, 0.05 * (1.35 ** attempt) + random.uniform(0.01, 0.02))
                     else:
-                        delay = min(0.65, 0.08 * (1.4 ** attempt) + random.uniform(0.01, 0.03))
+                        delay = min(0.45, 0.05 * (1.35 ** attempt) + random.uniform(0.01, 0.02))
                     return ("retry", RuntimeError(f"OpenSea: Rate Limited ({err_text}), backing off {delay:.2f}s"), delay)
 
                 if "can not perform trading operations" in err_text.lower() or "cannot perform trading operations" in err_text.lower():
@@ -1311,7 +1316,10 @@ class OpenSeaClient:
         async def _query_once(att: int) -> tuple[str, Any, float]:
             cur_client = await self.get_wallet_client(wallet.address)
             has_proxy = self._wallet_proxy_map.get(wallet.address.lower()) is not None
-            headers = self._get_headers(wallet.address, collection.slug)
+            # Never share one x-api-key rate-limit bucket across proxies or multi-wallet (>2) GQL bursts;
+            # os2-web GraphQL relies on per-IP + per-wallet SIWE JWT isolation when proxies are active.
+            send_key_on_gql = (not has_proxy) and (not self.proxies) and (not skip_rest)
+            headers = self._get_headers(wallet.address, collection.slug, include_api_key=send_key_on_gql)
             cur_q = int(variables["toAssets"][0]["quantity"])
             use_rest = (not skip_rest) and bool(self.api_key) and time.time() >= self._rest_rate_limited_until
 

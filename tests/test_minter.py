@@ -3245,7 +3245,263 @@ def test_broadcast_recovery_and_clean_rpc_host_errors():
     asyncio.run(run_test())
 
 
+def test_four_robinhood_rpc_config_and_parallel_sharding():
+    """Verify 4 Robinhood RPC slots in config/env, custom host wiring, parallel wallet sharding, escalation, and spread reads."""
+    import json
+    from bot import TelegramBot
+    from minter.chain import ChainClient
+    from minter.wallet import WalletManager
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        cfg_file = tmp / "config.json"
+        wm_file = tmp / "wallets.json"
+        cfg_data = {
+            "telegram_bot_token": "fake:tok",
+            "rpc_url": "https://fast-custom-1.p2pify.com/k1",
+            "fallback_rpc_url": "https://fast-custom-2.quiknode.pro/k2",
+            "robinhood_rpc_3": "https://fast-custom-3.ankr.com/k3",
+            "robinhood_rpc_4": "https://fast-custom-4.drpc.org/k4",
+            "wallets_file": str(wm_file),
+        }
+        cfg_file.write_text(json.dumps(cfg_data), encoding="utf-8")
+
+        env_backup = {k: os.environ.pop(k, None) for k in ("RPC_URL", "FALLBACK_RPC_URL", "ROBINHOOD_RPC_3", "ROBINHOOD_RPC_4")}
+        try:
+            os.environ["ROBINHOOD_RPC_4"] = "https://override-4.example.com/k4"
+            cfg = AppConfig.load(str(cfg_file))
+            primary_pool = cfg.get_primary_rpcs_for_chain(4663)
+            assert len(primary_pool) == 4
+            assert cfg.robinhood_rpc_3 == "https://fast-custom-3.ankr.com/k3"
+            assert cfg.robinhood_rpc_4 == "https://override-4.example.com/k4"
+
+            wm = WalletManager(str(wm_file))
+            bot = TelegramBot(cfg, wm)
+            # Even though RPC_URL does not contain "robinhood", all 4 custom RPCs + public fallbacks must wire in!
+            assert len(bot.chain.get_primary_pool()) == 4
+            assert "https://fast-custom-3.ankr.com/k3" in bot.chain.get_all_rpc_endpoints()
+            assert "https://override-4.example.com/k4" in bot.chain.get_all_rpc_endpoints()
+
+            saved_path = tmp / "saved.json"
+            cfg.save(str(saved_path))
+            saved_json = json.loads(saved_path.read_text(encoding="utf-8"))
+            assert saved_json["robinhood_rpc_3"] == "https://fast-custom-3.ankr.com/k3"
+            assert saved_json["robinhood_rpc_4"] == "https://override-4.example.com/k4"
+        finally:
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    async def run_test():
+        rpcs = ["https://rb-rpc-1.example", "https://rb-rpc-2.example", "https://rb-rpc-3.example", "https://rb-rpc-4.example"]
+        cl = ChainClient(
+            rpcs[0],
+            fallback_rpc_url=rpcs[1],
+            primary_rpcs=rpcs,
+            extra_rpcs=["https://rb-public-fb.example"],
+        )
+
+        # Case 1: rpc1 hangs 1.2s, rpc2..4 finish in 5ms -> all 8 sharded wallets succeed in <0.15s without hitting fallback
+        calls_log: list[tuple[str, str]] = []
+        mock_http = AsyncMock()
+
+        async def fast_sharded_post(url, json=None, headers=None):
+            method = (json or {}).get("method", "")
+            calls_log.append((url, method))
+            resp = MagicMock()
+            resp.status_code = 200
+            if url == rpcs[0] and method == "eth_sendRawTransaction":
+                await asyncio.sleep(1.2)
+            else:
+                await asyncio.sleep(0.005)
+            resp.json = lambda: {"result": "0x" + "1" * 64}
+            return resp
+
+        mock_http.post = fast_sharded_post
+        cl.get_client = AsyncMock(return_value=mock_http)
+
+        t0 = time.time()
+        hashes = await asyncio.gather(*[cl.broadcast_raw_transaction(b"\x02\x01", wallet_index=i) for i in range(8)])
+        elapsed = time.time() - t0
+        assert len(hashes) == 8
+        assert elapsed < 0.15, f"Slow rpc1 blocked parallel wallets (took {elapsed:.3f}s)"
+        # Check load spread across fast nodes and zero unnecessary public fallback calls
+        used_urls = {u for u, _ in calls_log}
+        assert "https://rb-public-fb.example" not in used_urls
+        assert rpcs[1] in used_urls and rpcs[2] in used_urls and rpcs[3] in used_urls
+
+        # Case 2: Wallet 0's shard pair (rpc1, rpc2) both HTTP 429 -> escalates immediately to (rpc3, rpc4, fb)
+        calls_log.clear()
+        cl._rpc_cooloff.clear()
+
+        async def pair_429_post(url, json=None, headers=None):
+            calls_log.append((url, "429test"))
+            resp = MagicMock()
+            if url in (rpcs[0], rpcs[1]):
+                resp.status_code = 429
+                resp.json = lambda: {}
+                return resp
+            resp.status_code = 200
+            resp.json = lambda: {"result": "0x" + "2" * 64}
+            return resp
+
+        mock_http.post = pair_429_post
+        res_esc = await cl.broadcast_raw_transaction(b"\x02\x02", wallet_index=0)
+        assert res_esc == "0x" + "2" * 64
+        assert any(u in (rpcs[2], rpcs[3], "https://rb-public-fb.example") for u, _ in calls_log)
+
+        # Case 3: Pair silently stalls >300ms -> auto-escalates to healthy rpc3 without waiting full timeout
+        calls_log.clear()
+        cl._rpc_cooloff.clear()
+
+        async def stall_pair_post(url, json=None, headers=None):
+            resp = MagicMock()
+            resp.status_code = 200
+            if url in (rpcs[0], rpcs[1]):
+                await asyncio.sleep(0.8)
+            else:
+                await asyncio.sleep(0.005)
+            resp.json = lambda: {"result": "0x" + "3" * 64}
+            return resp
+
+        mock_http.post = stall_pair_post
+        t1 = time.time()
+        res_stall = await cl.broadcast_raw_transaction(b"\x02\x03", wallet_index=0)
+        stall_elapsed = time.time() - t1
+        assert res_stall == "0x" + "3" * 64
+        assert stall_elapsed < 0.50, f"300ms stall escalation took too long ({stall_elapsed:.3f}s)"
+
+        # Case 4: get_nonces_batch spreads reads round-robin across all 4 primary RPCs instead of slamming rpc1 only
+        read_urls: list[str] = []
+        cl._rpc_cooloff.clear()
+
+        async def read_post(url, json=None, headers=None):
+            read_urls.append(url)
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json = lambda: {"result": "0x1"}
+            return resp
+
+        mock_http.post = read_post
+        addrs = [f"0x{i:040x}" for i in range(1, 9)]
+        nonces_res = await cl.get_nonces_batch(addrs)
+        assert len(nonces_res) == 8
+        assert len(set(read_urls)) == 4, f"Expected all 4 RPCs used for spread nonce reads, got {read_urls}"
+
+    asyncio.run(run_test())
+
+
+def test_multi_proxy_no_shared_api_key_gql_and_fast_429_recovery():
+    """Verify multi-proxy GQL drops shared x-api-key, >2 wallets skip REST burst, and 429 Retry-After stays bounded <=0.30s."""
+    from minter.chain import GasFees
+    from minter.client import CollectionInfo, DropStage, OpenSeaClient
+    from minter.engine import MintEngine, NonceTracker
+    from minter.wallet import WalletAccount
+
+    NonceTracker.reset()
+    proxies = ["http://u:p@10.0.1.1:8000", "http://u:p@10.0.1.2:8000"]
+    wallets = [WalletAccount("0x" + f"{i:064x}", label=f"W{i}") for i in range(1, 5)]
+    coll = CollectionInfo(
+        name="MultiGTD", slug="multi-gtd", contract_address="0x" + "9" * 40,
+        image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=0, max_supply=100, stages=[],
+    )
+    stage = DropStage(
+        uuid="s_gtd", label="GTD", stage_type="SIGNED_PRESALE", stage_index=0,
+        start_time="", end_time="", start_timestamp=int(time.time()) + 1, end_timestamp=int(time.time()) + 200,
+        max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+    )
+
+    async def run_test():
+        os_client = OpenSeaClient(api_key="shared_key_secret", proxies=proxies)
+        os_client.assign_wallet_proxies(wallets)
+        seen_gql_headers: list[dict[str, str]] = []
+        rest_hits = {"n": 0}
+        gql_attempts: dict[str, int] = {}
+
+        async def fast_gql_429_then_ok(url, json=None, headers=None):
+            seen_gql_headers.append(dict(headers or {}))
+            w_addr = (json or {}).get("variables", {}).get("address", "").lower()
+            gql_attempts[w_addr] = gql_attempts.get(w_addr, 0) + 1
+            resp = MagicMock()
+            if w_addr == wallets[0].address.lower() and gql_attempts[w_addr] == 1:
+                resp.status_code = 429
+                resp.headers = {"retry-after": "2"}
+                return resp
+            resp.status_code = 200
+            resp.headers = {}
+            resp.json = lambda: {
+                "data": {
+                    "swap": {
+                        "actions": [{"transactionSubmissionData": {"to": "0x" + "8" * 40, "data": "0x1122", "value": "0"}}],
+                        "errors": [],
+                    }
+                }
+            }
+            return resp
+
+        for w in wallets:
+            os_client._authenticated_wallets.add(w.address.lower())
+            os_client._wallet_tokens[w.address.lower()] = f"jwt_{w.label}"
+            wc = AsyncMock()
+            wc.is_closed = False
+            wc.post = fast_gql_429_then_ok
+            os_client._wallet_clients[w.address.lower()] = wc
+
+        async def count_rest(url, json=None, headers=None):
+            rest_hits["n"] += 1
+            resp = MagicMock()
+            resp.status_code = 409
+            resp.headers = {}
+            return resp
+
+        rcl = AsyncMock()
+        rcl.is_closed = False
+        rcl.post = count_rest
+        os_client._rest_client = rcl
+        os_client.authenticate_all_wallets = AsyncMock()
+
+        cfg = AppConfig()
+        cfg.broadcast_lead_ms = 0
+        mock_chain = MagicMock()
+        mock_chain.rpc_url = "https://rpc.example.com"
+        mock_chain.fallback_rpc_url = ""
+        mock_chain.timeout_seconds = 5.0
+        mock_chain.get_chain_id = AsyncMock(return_value=4663)
+        mock_chain.get_balances_batch = AsyncMock(return_value={w.address: int(1e18) for w in wallets})
+        mock_chain.get_nonces_batch = AsyncMock(return_value={w.address: 0 for w in wallets})
+        mock_chain.get_gas_fees = AsyncMock(return_value=GasFees(20_000_000, 2_000_000, 27_000_000))
+        mock_chain.broadcast_raw_transaction = AsyncMock(return_value="0x" + "e" * 64)
+        mock_chain.wait_for_receipt = AsyncMock(return_value=MagicMock(status=1, gas_used=120000, logs=[]))
+
+        engine = MintEngine(cfg, mock_chain, os_client)
+        # First fail W1's single_attempt T-10 probe only so all 4 enter T-0 pipeline_wallet
+        orig_hot = os_client.get_mint_action_hot
+        probe_done = {"v": False}
+
+        async def wrap_hot(c, w, qty, stg, **kwargs):
+            if kwargs.get("single_attempt") and not probe_done["v"]:
+                probe_done["v"] = True
+                raise RuntimeError("Waiting for OpenSea stage activation...")
+            return await orig_hot(c, w, qty, stg, **kwargs)
+
+        os_client.get_mint_action_hot = wrap_hot
+        results = await engine.execute_mint(coll, stage, wallets, quantity_per_wallet=1)
+        assert all(r.status == "SUCCESS" for r in results)
+        # >2 wallets at T-0 skips REST completely!
+        assert rest_hits["n"] == 0, f"Expected REST skipped for 4-wallet burst, got {rest_hits['n']} REST calls"
+        # None of the proxied/multi GQL requests carried shared x-api-key!
+        assert seen_gql_headers and all("x-api-key" not in h for h in seen_gql_headers)
+        # Bounded 429 retry (Retry-After: 2 capped to <=0.30s) kept W1 calldata time <450ms!
+        assert results[0].calldata_time_ms < 450, f"Expected fast 429 recovery <450ms, took {results[0].calldata_time_ms}ms"
+
+    asyncio.run(run_test())
+
+
 if __name__ == "__main__":
+    test_four_robinhood_rpc_config_and_parallel_sharding()
+    test_multi_proxy_no_shared_api_key_gql_and_fast_429_recovery()
     test_slow_rest_does_not_block_gql_or_hedge_spam()
     test_broadcast_recovery_and_clean_rpc_host_errors()
     test_no_duplicate_countdown_or_launch_messages()

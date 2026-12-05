@@ -111,6 +111,16 @@ class MintEngine:
             self.opensea.api_key = config.opensea_api_key
         self._cancel_requested = False
 
+    @staticmethod
+    async def _send_raw_sharded(chain: Any, raw_tx: bytes, wallet_index: int) -> str:
+        """Call broadcast_raw_transaction with wallet_index when supported, else 1-arg fallback."""
+        try:
+            return await chain.broadcast_raw_transaction(raw_tx, wallet_index=wallet_index)
+        except TypeError as te:
+            if "wallet_index" not in str(te):
+                raise
+            return await chain.broadcast_raw_transaction(raw_tx)
+
     def cancel(self) -> None:
         self._cancel_requested = True
 
@@ -172,6 +182,11 @@ class MintEngine:
             configured_chain_id = 0
 
         chain_id = collection.chain_id
+        chain_primary_rpcs = (
+            self.config.get_primary_rpcs_for_chain(chain_id)
+            if hasattr(self.config, "get_primary_rpcs_for_chain")
+            else []
+        )
         chain_extra_rpcs = (
             self.config.get_extra_rpcs_for_chain(chain_id)
             if hasattr(self.config, "get_extra_rpcs_for_chain")
@@ -193,9 +208,13 @@ class MintEngine:
                     sequencer_url=self.chain.sequencer_url,
                     timeout_seconds=self.chain.timeout_seconds,
                     extra_rpcs=chain_extra_rpcs,
+                    primary_rpcs=chain_primary_rpcs,
                 )
                 should_close_active_chain = True
-        elif isinstance(active_chain, ChainClient) and chain_extra_rpcs:
+        elif isinstance(active_chain, ChainClient):
+            for p_u in chain_primary_rpcs:
+                if p_u and p_u not in active_chain.primary_rpcs:
+                    active_chain.primary_rpcs.append(p_u)
             for extra_u in chain_extra_rpcs:
                 if extra_u and extra_u not in active_chain.extra_rpcs:
                     active_chain.extra_rpcs.append(extra_u)
@@ -233,7 +252,7 @@ class MintEngine:
             # 2. Check wallet balances and gas fees concurrently
             await notify("💰 Checking balances across all wallets...")
             addresses = [w.address for w in wallets]
-            bal_res, gas_res = await asyncio.gather(
+            step2_tasks: list[Any] = [
                 active_chain.get_balances_batch(addresses),
                 active_chain.get_gas_fees(
                     fee_multiplier=self.config.fee_multiplier,
@@ -241,8 +260,13 @@ class MintEngine:
                     fast_mode=fast_mode,
                     custom_gas_usd=custom_gas_usd,
                 ),
-                return_exceptions=True,
-            )
+            ]
+            if not is_scheduled and isinstance(active_chain, ChainClient):
+                step2_tasks.append(
+                    active_chain.warmup_all_rpcs(sockets_per_rpc=min(6, max(2, len(wallets) // 2)))
+                )
+            step2_res = await asyncio.gather(*step2_tasks, return_exceptions=True)
+            bal_res, gas_res = step2_res[0], step2_res[1]
             if isinstance(bal_res, Exception):
                 raise bal_res
             balances = bal_res
@@ -533,26 +557,39 @@ class MintEngine:
                     try:
                         os_cl = await self.opensea.get_client()
                         w_clients = [await self.opensea.get_wallet_client(w.address) for w in wallets]
+                        is_os_client = isinstance(self.opensea, OpenSeaClient)
+                        gen_hdrs = (
+                            self.opensea._get_headers(slug=collection.slug, include_api_key=False)
+                            if is_os_client
+                            else self.opensea._get_headers(slug=collection.slug)
+                        )
                         warm_coros = [
                             os_cl.post(
                                 GRAPHQL_URL,
                                 json={"query": "query KeepWarm { __typename }", "variables": {}},
-                                headers=self.opensea._get_headers(slug=collection.slug),
+                                headers=gen_hdrs,
                             ),
                         ]
-                        if hasattr(active_chain, "warmup_all_rpcs"):
-                            warm_coros.append(active_chain.warmup_all_rpcs())
+                        if isinstance(active_chain, ChainClient):
+                            warm_coros.append(
+                                active_chain.warmup_all_rpcs(sockets_per_rpc=min(6, max(2, len(wallets) // 2)))
+                            )
                         else:
                             warm_coros.append(active_chain.rpc_request("eth_blockNumber", []))
                             if active_chain.fallback_rpc_url and active_chain.fallback_rpc_url != active_chain.rpc_url:
                                 warm_coros.append(active_chain.rpc_request("eth_blockNumber", [], use_fallback=True))
-                        if isinstance(self.opensea, OpenSeaClient) and self.opensea.api_key:
+                        if is_os_client and self.opensea.api_key and len(wallets_needing_t0) <= 2:
                             warm_coros.append(self.opensea.warmup_rest())
                         for w, w_cl in zip(wallets, w_clients):
+                            w_hdrs = (
+                                self.opensea._get_headers(w.address, slug=collection.slug, include_api_key=False)
+                                if is_os_client
+                                else self.opensea._get_headers(w.address, slug=collection.slug)
+                            )
                             warm_coros.append(w_cl.post(
                                 GRAPHQL_URL,
                                 json={"query": "query KeepWarm { __typename }", "variables": {}},
-                                headers=self.opensea._get_headers(w.address, slug=collection.slug),
+                                headers=w_hdrs,
                             ))
                         await asyncio.gather(*warm_coros, return_exceptions=True)
                     except Exception:
@@ -584,12 +621,14 @@ class MintEngine:
 
             gas_bump_lock = asyncio.Lock()
             bumped_gas_cache: dict[str, GasFees | None] = {"fees": None}
+            wallet_idx_map = {w.address: i for i, w in enumerate(wallets)}
 
             async def _broadcast_with_recovery(
                 r: WalletMintResult,
                 raw_bytes: bytes,
                 w: WalletAccount,
                 nonce: int,
+                wallet_index: int = 0,
                 os_tries: int = 1,
                 is_presigned: bool = False,
             ) -> None:
@@ -599,7 +638,7 @@ class MintEngine:
 
                 for b_attempt in range(2):
                     try:
-                        await active_chain.broadcast_raw_transaction(cur_raw)
+                        await self._send_raw_sharded(active_chain, cur_raw, wallet_index)
                         r.broadcast_time_ms = int((time.time() - t0) * 1000)
                         if is_presigned:
                             print(f"[T-0] {w.label}: PreSigned | RPC={r.broadcast_time_ms}ms")
@@ -688,7 +727,12 @@ class MintEngine:
             async def broadcast_presigned(w_addr: str, raw_bytes: bytes) -> None:
                 r = next(res for res in results if res.wallet.address == w_addr)
                 await _broadcast_with_recovery(
-                    r, raw_bytes, r.wallet, nonces[w_addr], is_presigned=True
+                    r,
+                    raw_bytes,
+                    r.wallet,
+                    nonces[w_addr],
+                    wallet_index=wallet_idx_map.get(w_addr, 0),
+                    is_presigned=True,
                 )
 
             pipeline_sem = asyncio.Semaphore(25)
@@ -713,7 +757,10 @@ class MintEngine:
                 async with pipeline_sem:
                     try:
                         os_extra = (
-                            {"allow_hedging": (s_total == 1)}
+                            {
+                                "allow_hedging": (s_total == 1),
+                                "skip_rest": (len(wallets_needing_t0) > 2),
+                            }
                             if isinstance(self.opensea, OpenSeaClient)
                             else {}
                         )
@@ -775,6 +822,7 @@ class MintEngine:
                     raw_bytes,
                     w,
                     nonce,
+                    wallet_index=wallet_idx_map.get(w.address, idx),
                     os_tries=getattr(act, "attempts", 1),
                 )
 
@@ -796,13 +844,31 @@ class MintEngine:
 
             broadcasted = [r for r in results if r.tx_hash and not r.status.startswith("CANCELLED") and r.status != "FAILED"]
             if broadcasted:
-                max_bcast_ms = max((r.broadcast_time_ms for r in broadcasted), default=0)
-                max_calldata_ms = max((r.calldata_time_ms for r in broadcasted), default=0)
+                bcast_times = [r.broadcast_time_ms for r in broadcasted if r.broadcast_time_ms >= 0]
+                calldata_times = [r.calldata_time_ms for r in broadcasted if r.calldata_time_ms > 0]
+                max_bcast_ms = max(bcast_times, default=0)
+                avg_bcast_ms = int(sum(bcast_times) / max(1, len(bcast_times))) if bcast_times else 0
+                max_calldata_ms = max(calldata_times, default=0)
+                avg_calldata_ms = int(sum(calldata_times) / max(1, len(calldata_times))) if calldata_times else 0
                 max_dispatch_ms = max((r.calldata_time_ms + r.broadcast_time_ms for r in broadcasted), default=0)
                 if max_calldata_ms > 0:
-                    summary_time = f"<b>{max_dispatch_ms} ms</b> (Peak OS: {max_calldata_ms}ms | Peak RPC: {max_bcast_ms}ms)"
+                    os_part = (
+                        f"Peak OS: {max_calldata_ms}ms (avg {avg_calldata_ms}ms)"
+                        if len(calldata_times) > 1
+                        else f"Peak OS: {max_calldata_ms}ms"
+                    )
+                    rpc_part = (
+                        f"Peak RPC: {max_bcast_ms}ms (avg {avg_bcast_ms}ms)"
+                        if len(bcast_times) > 1
+                        else f"Peak RPC: {max_bcast_ms}ms"
+                    )
+                    summary_time = f"<b>{max_dispatch_ms} ms</b> ({os_part} | {rpc_part})"
                 else:
-                    summary_time = f"<b>{max_bcast_ms} ms</b> (RPC: {max_bcast_ms}ms)"
+                    summary_time = (
+                        f"<b>{max_bcast_ms} ms</b> (RPC: {max_bcast_ms}ms, avg {avg_bcast_ms}ms)"
+                        if len(bcast_times) > 1
+                        else f"<b>{max_bcast_ms} ms</b> (RPC: {max_bcast_ms}ms)"
+                    )
                 asyncio.create_task(
                     notify(f"✅ Dispatched {len(broadcasted)} transaction(s) in {summary_time}! Tracking receipts...")
                 )
@@ -931,7 +997,7 @@ class MintEngine:
             await notify(f"⚠️ Auto-transfer failed before broadcast: {r.transfer_error}")
             return
 
-        async def _send_wallet_tokens(r: WalletMintResult) -> None:
+        async def _send_wallet_tokens(r: WalletMintResult, t_idx: int = 0) -> None:
             r.transfer_to = target_checksum
             if r.wallet.address.lower() == target_checksum.lower():
                 r.transfer_status = "SKIPPED_SAME_WALLET"
@@ -990,7 +1056,7 @@ class MintEngine:
                 }
                 raw_bytes, tx_hash = r.wallet.sign_transaction(tx_dict)
                 try:
-                    await active_chain.broadcast_raw_transaction(raw_bytes)
+                    await self._send_raw_sharded(active_chain, raw_bytes, t_idx)
                     rec = await active_chain.wait_for_receipt(tx_hash, timeout_seconds=30.0, poll_interval=0.2)
                 except Exception as tx_ex:
                     r.transfer_status = "NOT_ABLE_TO_SEND"
@@ -1013,7 +1079,7 @@ class MintEngine:
 
             r.transfer_status = "SENT"
 
-        await asyncio.gather(*[_send_wallet_tokens(r) for r in results], return_exceptions=True)
+        await asyncio.gather(*[_send_wallet_tokens(r, i) for i, r in enumerate(results)], return_exceptions=True)
         sent_cnt = sum(1 for r in results if r.transfer_status == "SENT")
         fail_cnt = sum(1 for r in results if r.transfer_status == "NOT_ABLE_TO_SEND")
         if fail_cnt == 0:

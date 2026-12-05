@@ -25,10 +25,14 @@ class TelegramBot:
     def __init__(self, config: AppConfig, wallet_mgr: WalletManager) -> None:
         self.config = config
         self.wallets = wallet_mgr
+        rb_primary = (
+            config.get_primary_rpcs_for_chain(4663)
+            if hasattr(config, "get_primary_rpcs_for_chain")
+            else [u for u in (config.rpc_url, config.fallback_rpc_url) if u]
+        )
         rb_extra = (
             config.get_extra_rpcs_for_chain(4663)
             if hasattr(config, "get_extra_rpcs_for_chain")
-            and ("robinhood" in config.rpc_url.lower() or "chain.robinhood.com" in config.rpc_url.lower())
             else list(getattr(config, "extra_broadcast_rpcs", []))
         )
         self.chain = ChainClient(
@@ -36,6 +40,7 @@ class TelegramBot:
             config.fallback_rpc_url,
             sequencer_url=config.robinhood_sequencer_url,
             extra_rpcs=rb_extra,
+            primary_rpcs=rb_primary,
         )
         self.opensea = OpenSeaClient(
             timeout_seconds=config.opensea_timeout_ms / 1000.0,
@@ -715,16 +720,22 @@ class TelegramBot:
         confirm_times = [r.confirm_time_seconds for r in results if r.confirm_time_seconds > 0]
         avg_confirm_time = sum(confirm_times) / max(1, len(confirm_times)) if confirm_times else 0.0
         max_confirm_time = max(confirm_times, default=0.0)
-        broadcast_ms = max((r.broadcast_time_ms for r in results), default=0)
+        bcast_times = [r.broadcast_time_ms for r in results if r.broadcast_time_ms > 0]
+        broadcast_ms = max(bcast_times, default=0)
+        avg_bcast_ms = int(sum(bcast_times) / max(1, len(bcast_times))) if bcast_times else 0
 
         summary_lines = [f"<b>📊 Final Mint Results: {coll.name}</b>"]
         if max_total_time > 0:
-            max_calldata_ms = max((getattr(r, "calldata_time_ms", 0) for r in results), default=0)
+            os_times = [getattr(r, "calldata_time_ms", 0) for r in results if getattr(r, "calldata_time_ms", 0) > 0]
+            max_calldata_ms = max(os_times, default=0)
+            avg_os_ms = int(sum(os_times) / max(1, len(os_times))) if os_times else 0
             on_chain_str = f"On-chain: {max_confirm_time:.2f}s (avg: {avg_confirm_time:.2f}s)" if len(confirm_times) > 1 else f"On-chain: {max_confirm_time:.2f}s"
+            os_str = f"OpenSea: {max_calldata_ms}ms (avg: {avg_os_ms}ms)" if len(os_times) > 1 else f"OpenSea: {max_calldata_ms}ms"
+            rpc_str = f"RPC: {broadcast_ms}ms (avg: {avg_bcast_ms}ms)" if len(bcast_times) > 1 else f"RPC: {broadcast_ms}ms"
             if max_calldata_ms > 0:
-                breakdown = f"OpenSea: {max_calldata_ms}ms | RPC: {broadcast_ms}ms | {on_chain_str}"
+                breakdown = f"{os_str} | {rpc_str} | {on_chain_str}"
             else:
-                breakdown = f"Direct SeaDrop (0ms OS) | RPC: {broadcast_ms}ms | {on_chain_str}"
+                breakdown = f"Direct SeaDrop (0ms OS) | {rpc_str} | {on_chain_str}"
             summary_lines.append(
                 f"⏱️ <b>Total Time Taken:</b> <b>{max_total_time:.2f}s</b> ({breakdown})\n"
             )
@@ -1133,13 +1144,20 @@ class TelegramBot:
             network_name = f"Custom ({self.config.rpc_url})"
 
         extra_cnt = len(self.chain.get_all_rpc_endpoints()) if hasattr(self.chain, "get_all_rpc_endpoints") else 1
+        primary_cnt = len(self.chain.get_primary_pool()) if hasattr(self.chain, "get_primary_pool") else 1
         px_cnt = len(getattr(self.opensea, "proxies", []))
         px_summary = f"{px_cnt} proxy(s) + Direct ({px_cnt + 1} IPs)" if px_cnt > 0 else "None (Smart Wave Direct)"
 
+        rb_slots = (
+            self.config.get_primary_rpcs_for_chain(4663)
+            if hasattr(self.config, "get_primary_rpcs_for_chain")
+            else [self.config.rpc_url]
+        )
+        rb_hosts = ", ".join(u.split("//", 1)[-1].split("/", 1)[0] for u in rb_slots if u) or "None"
+
         text = (
             "<b>⚙️ Current Bot Settings:</b>\n\n"
-            f"• <b>Robinhood RPC:</b> <code>{self.config.rpc_url}</code>\n"
-            f"• <b>Broadcast Shotgun Pool:</b> {extra_cnt} active RPC endpoint(s)\n"
+            f"• <b>Robinhood Parallel RPCs ({primary_cnt} custom / {extra_cnt} total):</b> <code>{rb_hosts}</code>\n"
             f"• <b>OpenSea Proxy Pool:</b> {px_summary}\n"
             f"• <b>Ink RPC:</b> <code>{self.config.ink_rpc_url}</code>\n"
             f"• <b>Ethereum RPC:</b> <code>{self.config.eth_rpc_url}</code>\n"

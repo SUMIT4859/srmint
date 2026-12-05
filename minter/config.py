@@ -79,6 +79,8 @@ class AppConfig:
     telegram_admin_id: int = 0
     rpc_url: str = "https://rpc.mainnet.chain.robinhood.com"
     fallback_rpc_url: str = "https://rpc.mainnet.chain.robinhood.com"
+    robinhood_rpc_3: str = ""
+    robinhood_rpc_4: str = ""
     robinhood_sequencer_url: str = "https://sequencer.mainnet.chain.robinhood.com"
     ink_rpc_url: str = "https://rpc-gel.inkonchain.com"
     ink_fallback_rpc_url: str = "https://rpc-qnd.inkonchain.com"
@@ -120,17 +122,40 @@ class AppConfig:
         info = get_chain_info(chain_id)
         return (info.get("default_rpc", ""), info.get("fallback_rpc", ""))
 
+    def get_primary_rpcs_for_chain(self, chain_id: int) -> list[str]:
+        """Return deduplicated user-configured primary/dedicated RPC pool for the chain."""
+        primary, fallback = self.get_rpc_for_chain(chain_id)
+        if chain_id == 4663:
+            candidates = [
+                primary,
+                fallback,
+                self.robinhood_rpc_3,
+                self.robinhood_rpc_4,
+            ] + list(self.extra_broadcast_rpcs)
+        else:
+            candidates = [primary, fallback]
+        rpcs: list[str] = []
+        for u in candidates:
+            u_clean = (u or "").strip()
+            if u_clean and u_clean not in rpcs:
+                rpcs.append(u_clean)
+        return rpcs
+
     def get_extra_rpcs_for_chain(self, chain_id: int) -> list[str]:
         """Return deduplicated extra broadcast RPCs for the target chain ID."""
         from .constants import get_extra_rpcs
         rpcs: list[str] = []
         if chain_id == 4663:
-            candidates = list(self.extra_broadcast_rpcs) + get_extra_rpcs(chain_id)
+            candidates = [
+                self.robinhood_rpc_3,
+                self.robinhood_rpc_4,
+            ] + list(self.extra_broadcast_rpcs) + get_extra_rpcs(chain_id)
         else:
             candidates = get_extra_rpcs(chain_id)
         for u in candidates:
-            if u and u not in rpcs:
-                rpcs.append(u)
+            u_clean = (u or "").strip()
+            if u_clean and u_clean not in rpcs:
+                rpcs.append(u_clean)
         return rpcs
 
     @classmethod
@@ -156,8 +181,10 @@ class AppConfig:
         if admin_id_str and admin_id_str.isdigit():
             cfg.telegram_admin_id = int(admin_id_str)
 
-        cfg.rpc_url = os.getenv("RPC_URL", cfg.rpc_url)
-        cfg.fallback_rpc_url = os.getenv("FALLBACK_RPC_URL", cfg.fallback_rpc_url)
+        cfg.rpc_url = (os.getenv("RPC_URL", cfg.rpc_url) or "").strip()
+        cfg.fallback_rpc_url = (os.getenv("FALLBACK_RPC_URL", cfg.fallback_rpc_url) or "").strip()
+        cfg.robinhood_rpc_3 = (os.getenv("ROBINHOOD_RPC_3", cfg.robinhood_rpc_3) or "").strip()
+        cfg.robinhood_rpc_4 = (os.getenv("ROBINHOOD_RPC_4", cfg.robinhood_rpc_4) or "").strip()
         cfg.robinhood_sequencer_url = os.getenv("ROBINHOOD_SEQUENCER_URL", cfg.robinhood_sequencer_url)
         cfg.ink_rpc_url = os.getenv("INK_RPC_URL", cfg.ink_rpc_url)
         cfg.ink_fallback_rpc_url = os.getenv("INK_FALLBACK_RPC_URL", cfg.ink_fallback_rpc_url)
@@ -224,6 +251,8 @@ class AppConfig:
             "telegram_admin_id": self.telegram_admin_id,
             "rpc_url": self.rpc_url,
             "fallback_rpc_url": self.fallback_rpc_url,
+            "robinhood_rpc_3": self.robinhood_rpc_3,
+            "robinhood_rpc_4": self.robinhood_rpc_4,
             "ink_rpc_url": self.ink_rpc_url,
             "ink_fallback_rpc_url": self.ink_fallback_rpc_url,
             "eth_rpc_url": self.eth_rpc_url,
