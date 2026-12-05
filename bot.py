@@ -645,6 +645,14 @@ class TelegramBot:
                 f"• {note_str} (Requested: {qty})",
             )
 
+        timer_msg_ids: list[int] = []
+
+        async def _delete_timer_safely(old_mid: int) -> None:
+            try:
+                await self.delete_message(chat_id, old_mid)
+            except Exception:
+                pass
+
         async def on_progress(status_text: str) -> None:
             active_count = sum(1 for m in self._active_mints.values() if m.get("task") and not m["task"].done())
             prefix = ""
@@ -652,15 +660,22 @@ class TelegramBot:
                 prefix = f"🏷️ <b>[{coll.name}]</b>\n"
             formatted_text = f"{prefix}{status_text}"
 
-            # If during countdown or pre-signing wait phase, attach a collection-specific cancel button!
-            is_countdown = any(kw in status_text.lower() for kw in ["countdown", "until mint starts", "mint opens at", "t-"])
-            if is_countdown and "firing" not in status_text.lower():
+            status_lower = status_text.lower()
+            is_timer_tick = "until mint starts" in status_lower
+            is_countdown = any(kw in status_lower for kw in ["countdown", "until mint starts", "mint opens at", "t-"])
+            if is_countdown and "firing" not in status_lower:
                 keyboard = {
                     "inline_keyboard": [
                         [{"text": f"🛑 Cancel {coll.name[:18]}", "callback_data": f"abort_job_{job_id}"}]
                     ]
                 }
-                await self.send_message(chat_id, formatted_text, reply_markup=keyboard)
+                sent_mid = await self.send_message(chat_id, formatted_text, reply_markup=keyboard)
+                if is_timer_tick and isinstance(sent_mid, int) and not isinstance(sent_mid, bool):
+                    timer_msg_ids.append(sent_mid)
+                    # After 3rd timer message arrives, delete #1; when #4 arrives, delete #2 (keeps latest 2 timers visible)
+                    while len(timer_msg_ids) >= 3:
+                        oldest_mid = timer_msg_ids.pop(0)
+                        asyncio.create_task(_delete_timer_safely(oldest_mid))
             else:
                 await self.send_message(chat_id, formatted_text)
 

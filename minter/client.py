@@ -7,6 +7,7 @@ import random
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -898,9 +899,13 @@ class OpenSeaClient:
             max_mint = int(st.get("maxTotalMintableByWallet") or 1)
 
             price_info = st.get("price", {}).get("token", {})
-            unit_val = float(price_info.get("unit") or 0.0)
+            raw_unit = price_info.get("unit") or 0
+            unit_val = float(raw_unit)
             sym = price_info.get("symbol", "ETH")
-            price_wei = int(unit_val * 1e18)
+            try:
+                price_wei = int(Decimal(str(raw_unit)) * Decimal(10**18))
+            except Exception:
+                price_wei = int(unit_val * 1e18)
 
             stages.append(
                 DropStage(

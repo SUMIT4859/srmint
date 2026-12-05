@@ -433,7 +433,7 @@ def test_pipelined_mint_engine_execution():
     from minter.engine import MintEngine
     from minter.client import CollectionInfo, DropStage, MintAction
     from minter.config import AppConfig
-    from minter.chain import GasFees, TransactionReceipt
+    from minter.chain import ChainClient, GasFees, TransactionReceipt
 
     cfg = AppConfig()
     cfg.broadcast_lead_ms = 0
@@ -1253,7 +1253,7 @@ def test_active_scheduled_mint_cancellation():
     from minter.client import CollectionInfo, DropStage, OpenSeaClient
     from minter.wallet import WalletAccount
     from minter.config import AppConfig
-    from minter.chain import GasFees
+    from minter.chain import ChainClient, GasFees
 
     async def run_test():
         cfg = AppConfig()
@@ -1378,7 +1378,7 @@ def test_simultaneous_multi_drop_selective_cancellation():
     """Verify that cancelling one drop does not affect or cancel another simultaneously running drop."""
     from minter.engine import MintEngine, NonceTracker
     from minter.client import CollectionInfo, DropStage
-    from minter.chain import GasFees
+    from minter.chain import ChainClient, GasFees
     NonceTracker.reset()
 
     async def run_test():
@@ -1838,7 +1838,7 @@ def test_hybrid_rest_and_gql_mint_race():
 
 def test_revert_diagnosis_and_t0_timing():
     """Verify failed tx receipt simulates exact contract error via eth_call and allowlist avoids firing 120ms early."""
-    from minter.chain import GasFees
+    from minter.chain import ChainClient, GasFees
     from minter.client import CollectionInfo, DropStage, MintAction
     from minter.engine import MintEngine, NonceTracker
     from minter.wallet import WalletAccount
@@ -2230,7 +2230,7 @@ def test_multi_proxy_routing_and_403_fallback():
 def test_single_t10_probe_smart_wave_and_telegram_proxies():
     """Verify scheduled T-10s probes only Wallet #1, Smart Wave triggers when >4 wallets/IP, and /setproxies works."""
     from bot import TelegramBot
-    from minter.chain import GasFees
+    from minter.chain import ChainClient, GasFees
     from minter.client import CollectionInfo, DropStage, MintAction, OpenSeaClient
     from minter.engine import MintEngine, NonceTracker
     from minter.wallet import WalletAccount, WalletManager
@@ -2611,7 +2611,7 @@ def test_auto_transfer_minted_nfts_and_non_transferable():
     """Verify receipt ERC-721/ERC-1155 extraction, default no-transfer, multi-wallet/multi-qty auto-transfer, soulbound 'Not able to send', and /to UI."""
     from eth_abi import encode
     from bot import TelegramBot
-    from minter.chain import GasFees, TransactionReceipt
+    from minter.chain import ChainClient, GasFees, TransactionReceipt
     from minter.client import CollectionInfo, DropStage
     from minter.constants import (
         ERC721_TRANSFER_EVENT_TOPIC,
@@ -2838,7 +2838,7 @@ def test_no_duplicate_countdown_or_launch_messages():
     """Verify countdown milestones (T-60s, T-30s, T-20s, T-15s) fire strictly once and double-tapping mint_launch launches once."""
     from bot import TelegramBot
     from minter import engine as eng_mod
-    from minter.chain import GasFees
+    from minter.chain import ChainClient, GasFees
     from minter.client import CollectionInfo, DropStage
     from minter.engine import MintEngine, NonceTracker
     from minter.wallet import WalletAccount, WalletManager
@@ -3395,7 +3395,7 @@ def test_four_robinhood_rpc_config_and_parallel_sharding():
 
 def test_multi_proxy_no_shared_api_key_gql_and_fast_429_recovery():
     """Verify multi-proxy GQL drops shared x-api-key, >2 wallets skip REST burst, and 429 Retry-After stays bounded <=0.30s."""
-    from minter.chain import GasFees
+    from minter.chain import ChainClient, GasFees
     from minter.client import CollectionInfo, DropStage, OpenSeaClient
     from minter.engine import MintEngine, NonceTracker
     from minter.wallet import WalletAccount
@@ -3499,7 +3499,231 @@ def test_multi_proxy_no_shared_api_key_gql_and_fast_429_recovery():
     asyncio.run(run_test())
 
 
+def test_scheduled_public_seadrop_verification_timing_and_retry():
+    """Verify exact Decimal wei parsing, L2 T+0 Public timing, NotActive auto-retry, and non-SeaDropV1 OpenSea fallback."""
+    from eth_abi import encode as abi_encode
+    from minter.chain import ChainClient, GasFees
+    from minter.client import CollectionInfo, DropStage, MintAction, OpenSeaClient
+    from minter.constants import GET_PUBLIC_DROP_SELECTOR, OPENSEA_SEADROP_ADDRESS
+    from minter.engine import MintEngine, NonceTracker
+    from minter.wallet import WalletAccount
+
+    NonceTracker.reset()
+
+    async def run_test():
+        # 1. Decimal wei parsing avoids 1-wei float rounding bugs (0.0069 ETH -> 6900000000000000)
+        os_client = OpenSeaClient()
+        mock_http = AsyncMock()
+        mock_http.is_closed = False
+        coll_resp = MagicMock()
+        coll_resp.status_code = 200
+        coll_resp.raise_for_status = lambda: None
+        coll_resp.json = lambda: {
+            "data": {
+                "collectionBySlug": {
+                    "name": "PaidPublic",
+                    "slug": "paid-pub",
+                    "address": "0x" + "2" * 40,
+                    "imageUrl": "",
+                    "chain": {"identifier": "ROBINHOOD", "networkId": 4663},
+                },
+                "dropBySlug": {
+                    "maxSupply": 100,
+                    "totalSupply": 0,
+                    "stages": [{
+                        "uuid": "pub1",
+                        "label": "Public Sale",
+                        "stageType": "PUBLIC_SALE",
+                        "stageIndex": 0,
+                        "startTime": "",
+                        "endTime": "",
+                        "maxTotalMintableByWallet": 2,
+                        "price": {"token": {"unit": 0.0069, "symbol": "ETH"}},
+                    }],
+                },
+            }
+        }
+        mock_http.post = AsyncMock(return_value=coll_resp)
+        os_client._client = mock_http
+        fetched = await os_client.fetch_collection("paid-pub")
+        assert fetched.stages[0].price_wei == 6900000000000000, f"Float rounding error: {fetched.stages[0].price_wei}"
+
+        # 2. Scheduled Robinhood Public mint fires >= start_ts (lead=0 on L2) and auto-retries ONCE on NotActive (0xd415a9ab)
+        cfg = AppConfig()
+        cfg.broadcast_lead_ms = 80
+        wallet = WalletAccount("0x" + "3" * 64, label="PubW")
+        start_ts = int(time.time()) + 1
+        pub_stage = DropStage(
+            uuid="pub1", label="Public Sale", stage_type="PUBLIC_SALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=start_ts, end_timestamp=start_ts + 300,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+        coll = CollectionInfo(
+            name="PubSched", slug="pub-sched", contract_address="0x" + "2" * 40,
+            image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=0, max_supply=100, stages=[pub_stage],
+        )
+
+        # Valid getPublicDrop response: mintPrice=0, startTime=start_ts, endTime=start_ts+300, max=1, feeBps=1000, restrict=True
+        encoded_drop = "0x" + abi_encode(
+            ["uint80", "uint48", "uint48", "uint16", "uint16", "bool"],
+            [0, start_ts, start_ts + 300, 1, 1000, True],
+        ).hex()
+
+        mock_chain = ChainClient("https://rpc.robinhood.org")
+        mock_chain._chain_id = 4663
+        mock_chain.timeout_seconds = 5.0
+        mock_chain.get_balances_batch = AsyncMock(return_value={wallet.address: int(1e18)})
+        mock_chain.get_nonces_batch = AsyncMock(return_value={wallet.address: 10})
+        mock_chain.get_gas_fees = AsyncMock(return_value=GasFees(20_000_000, 2_000_000, 27_000_000))
+
+        bcast_times: list[float] = []
+        receipt_calls = {"n": 0}
+
+        async def mock_bcast(raw_bytes):
+            bcast_times.append(time.time())
+            return "0x" + ("1" * 64 if len(bcast_times) == 1 else "2" * 64)
+
+        mock_chain.broadcast_raw_transaction = mock_bcast
+
+        async def mock_receipt(txh, timeout_seconds=30.0, poll_interval=0.15):
+            receipt_calls["n"] += 1
+            if receipt_calls["n"] == 1:
+                return MagicMock(status=0, gas_used=45000, logs=[])
+            return MagicMock(status=1, gas_used=125000, logs=[])
+
+        mock_chain.wait_for_receipt = mock_receipt
+
+        async def mock_call(to, data, from_address=None, value_wei=0):
+            if to == OPENSEA_SEADROP_ADDRESS and data.startswith("0x" + GET_PUBLIC_DROP_SELECTOR.hex()):
+                return encoded_drop
+            raise RuntimeError("execution reverted: 0xd415a9ab")
+
+        mock_chain.call = mock_call
+        mock_os = MagicMock()
+        mock_os.start_heartbeat = MagicMock()
+        mock_os.stop_heartbeat = MagicMock()
+
+        engine = MintEngine(cfg, mock_chain, mock_os)
+        results = await engine.execute_mint(coll, pub_stage, [wallet], quantity_per_wallet=1)
+        assert results[0].status == "SUCCESS", f"Expected NotActive retry success, got {results[0].error_message}"
+        assert len(bcast_times) == 2, f"Expected initial broadcast + 1 NotActive retry, got {len(bcast_times)}"
+        assert bcast_times[0] >= start_ts - 0.005, (
+            f"L2 scheduled Public fired early ({bcast_times[0] - start_ts:.3f}s)"
+        )
+
+        # 3. Non-SeaDropV1 Public drop (getPublicDrop end_time == 0) automatically falls back to OpenSea calldata
+        NonceTracker.reset()
+        empty_drop_hex = "0x" + abi_encode(["uint80", "uint48", "uint48", "uint16", "uint16", "bool"], [0, 0, 0, 0, 0, False]).hex()
+        mock_chain2 = ChainClient("https://rpc.robinhood.org")
+        mock_chain2._chain_id = 4663
+        mock_chain2.timeout_seconds = 5.0
+        mock_chain2.get_balances_batch = AsyncMock(return_value={wallet.address: int(1e18)})
+        mock_chain2.get_nonces_batch = AsyncMock(return_value={wallet.address: 12})
+        mock_chain2.get_gas_fees = AsyncMock(return_value=GasFees(20_000_000, 2_000_000, 27_000_000))
+        mock_chain2.call = AsyncMock(return_value=empty_drop_hex)
+        mock_chain2.broadcast_raw_transaction = AsyncMock(return_value="0x" + "3" * 64)
+        mock_chain2.wait_for_receipt = AsyncMock(return_value=MagicMock(status=1, gas_used=135000, logs=[]))
+
+        mock_os2 = MagicMock()
+        mock_os2.start_heartbeat = MagicMock()
+        mock_os2.stop_heartbeat = MagicMock()
+        mock_os2.authenticate_all_wallets = AsyncMock()
+        mock_os2.get_mint_action_hot = AsyncMock(
+            return_value=MintAction(target="0x" + "9" * 40, value=0, calldata=b"\xab\xcd")
+        )
+        live_pub_stage = DropStage(
+            uuid="pub2", label="Custom Public", stage_type="PUBLIC_SALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=int(time.time()) - 5, end_timestamp=int(time.time()) + 300,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+        engine2 = MintEngine(cfg, mock_chain2, mock_os2)
+        res_fb = await engine2.execute_mint(coll, live_pub_stage, [wallet], quantity_per_wallet=1)
+        assert res_fb[0].status == "SUCCESS"
+        assert mock_os2.authenticate_all_wallets.call_count == 1
+        assert mock_os2.get_mint_action_hot.call_count == 1
+
+    asyncio.run(run_test())
+
+
+def test_rolling_countdown_timer_message_cleanup():
+    """Verify countdown timer ticks delete previous timer messages (after 3rd -> del #1, 4th -> del #2) without touching non-timer messages."""
+    from unittest.mock import patch
+    from bot import TelegramBot
+    from minter.client import CollectionInfo, DropStage
+    from minter.wallet import WalletAccount, WalletManager
+
+    async def run_test():
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bcfg = AppConfig()
+            bcfg.telegram_bot_token = "fake:tok"
+            bcfg._config_path = str(tmp / "config.json")
+            wm = WalletManager(str(tmp / "wallets.json"))
+            w = wm.add_wallet("0x" + "1" * 64, label="W1")
+
+            bot = TelegramBot(bcfg, wm)
+            bot.edit_message = AsyncMock()
+            next_mid = {"id": 100}
+            sent_log: list[tuple[int, str]] = []
+            deleted_mids: list[int] = []
+
+            async def fake_send(cid, text, reply_markup=None, parse_mode="HTML"):
+                mid = next_mid["id"]
+                next_mid["id"] += 1
+                sent_log.append((mid, text))
+                return mid
+
+            async def fake_delete(cid, mid):
+                deleted_mids.append(mid)
+
+            bot.send_message = fake_send
+            bot.delete_message = fake_delete
+
+            stage = DropStage(
+                uuid="s1", label="Public", stage_type="PUBLIC_SALE", stage_index=0,
+                start_time="02:30:00Z", end_time="", start_timestamp=int(time.time()) + 500, end_timestamp=int(time.time()) + 800,
+                max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+            )
+            coll = CollectionInfo(
+                name="Owltopia", slug="owltopia", contract_address="0x" + "2" * 40,
+                image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=0, max_supply=100, stages=[stage],
+            )
+
+            async def fake_exec(**kwargs):
+                cb = kwargs["on_progress"]
+                await cb("⏳ Mint opens at 02:30:00Z.\nStarting countdown (150s remaining)...")  # mid 100 (initial, keep!)
+                await cb("⏳ T-120s until mint starts...")  # mid 101 (timer #1)
+                await cb("⏳ T-90s until mint starts...")   # mid 102 (timer #2)
+                await asyncio.sleep(0.01)
+                assert deleted_mids == [], f"Should not delete before 3rd timer msg, deleted={deleted_mids}"
+                await cb("⏳ T-60s until mint starts...")   # mid 103 (timer #3 -> deletes 101!)
+                await asyncio.sleep(0.01)
+                assert deleted_mids == [101], f"Expected timer #1 (101) deleted on 3rd tick, got {deleted_mids}"
+                await cb("⏳ T-30s until mint starts...")   # mid 104 (timer #4 -> deletes 102!)
+                await asyncio.sleep(0.01)
+                assert deleted_mids == [101, 102], f"Expected timer #2 (102) deleted on 4th tick, got {deleted_mids}"
+                await cb("🚀 T-10s: Pre-fetching nonces & pre-signing transactions for all wallets...")  # mid 105 (keep!)
+                await cb("⚡ T-0: FIRING TRANSACTIONS TO RPC! 🚀")  # mid 106 (keep!)
+                return []
+
+            with patch("minter.engine.MintEngine.execute_mint", side_effect=fake_exec):
+                sess = {
+                    "collection": coll,
+                    "selected_stage": stage,
+                    "quantity": 1,
+                    "selected_wallets": [w],
+                }
+                await bot.handle_mint_launch(123, 55, job_id="owl_55", session=sess)
+                await asyncio.sleep(0.01)
+
+            assert deleted_mids == [101, 102], f"Only first 2 timer messages should be deleted, got {deleted_mids}"
+
+    asyncio.run(run_test())
+
+
 if __name__ == "__main__":
+    test_scheduled_public_seadrop_verification_timing_and_retry()
+    test_rolling_countdown_timer_message_cleanup()
     test_four_robinhood_rpc_config_and_parallel_sharding()
     test_multi_proxy_no_shared_api_key_gql_and_fast_429_recovery()
     test_slow_rest_does_not_block_gql_or_hedge_spam()

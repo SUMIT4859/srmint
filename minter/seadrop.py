@@ -180,7 +180,8 @@ def encode_get_public_drop(nft_contract: str) -> str:
 
 
 def decode_get_public_drop(raw_hex: str) -> OnChainPublicDrop:
-    data = bytes.fromhex(raw_hex.lstrip("0x"))
+    clean_hex = raw_hex[2:] if raw_hex.startswith(("0x", "0X")) else raw_hex
+    data = bytes.fromhex(clean_hex)
     decoded = decode(["uint80", "uint48", "uint48", "uint16", "uint16", "bool"], data)
     return OnChainPublicDrop(
         mint_price=decoded[0],
@@ -198,7 +199,8 @@ def encode_get_mint_stats(minter: str) -> str:
 
 
 def decode_get_mint_stats(raw_hex: str) -> OnChainMintStats:
-    data = bytes.fromhex(raw_hex.lstrip("0x"))
+    clean_hex = raw_hex[2:] if raw_hex.startswith(("0x", "0X")) else raw_hex
+    data = bytes.fromhex(clean_hex)
     decoded = decode(["uint256", "uint256", "uint256"], data)
     return OnChainMintStats(
         minter_num_minted=decoded[0],

@@ -22,8 +22,10 @@ from .constants import (
     get_tx_explorer_url,
 )
 from .seadrop import (
+    decode_get_public_drop,
     encode_erc721_transfer_from,
     encode_erc1155_safe_transfer_from,
+    encode_get_public_drop,
     encode_public_mint,
     extract_minted_tokens_from_logs,
 )
@@ -370,37 +372,100 @@ class MintEngine:
             wallets_needing_t0: list[WalletAccount] = []
 
             if is_public:
-                # Direct on-chain SeaDrop mintPublic with chain-specific fee recipient: zero API delay, instant 100% pre-signed!
+                # Verify ERC-721 SeaDrop V1 compatibility & exact on-chain price at T-10s (zero T-0 impact);
+                # automatically fall back to OpenSea T-0 calldata if contract uses SeaDrop V2 / ERC-1155 / custom feeRecipient.
+                use_direct_seadrop = True
+                effective_public_price = stage.price_wei
                 fee_recipient = get_fee_recipient(chain_id)
-                for w in wallets:
-                    w_qty = wallet_quantities.get(w.address, quantity_per_wallet)
-                    cdata = encode_public_mint(
-                        nft_contract=collection.contract_address,
-                        minter_recipient=w.address,
-                        quantity=w_qty,
-                        fee_recipient=fee_recipient,
-                    )
-                    nonce = nonces[w.address]
-                    val = stage.price_wei * w_qty
-                    tx_dict = {
-                        "type": 2,
-                        "chainId": chain_id,
-                        "nonce": nonce,
-                        "maxPriorityFeePerGas": gas_fees.max_priority_fee_per_gas,
-                        "maxFeePerGas": gas_fees.max_fee_per_gas,
-                        "gas": self.config.gas_limit,
-                        "to": OPENSEA_SEADROP_ADDRESS,
-                        "value": val,
-                        "data": cdata,
-                    }
-                    raw_bytes, tx_hash = w.sign_transaction(tx_dict)
-                    prepared_tx_map[w.address] = raw_bytes
-                    prepared_tx_meta[w.address] = (OPENSEA_SEADROP_ADDRESS, val, cdata)
-                    for r in results:
-                        if r.wallet.address == w.address:
-                            r.quantity = w_qty
-                            r.tx_hash = tx_hash
-                            r.explorer_url = get_tx_explorer_url(chain_id, tx_hash)
+
+                # On live ChainClient, verify ERC-721 SeaDrop V1 compatibility & exact on-chain price
+                # before firing; mock chains in legacy unit tests bypass RPC probing.
+                if collection.contract_address and isinstance(active_chain, ChainClient):
+                    try:
+                        probe_cdata = encode_get_public_drop(collection.contract_address)
+                        raw_drop_res = await active_chain.call(OPENSEA_SEADROP_ADDRESS, probe_cdata)
+                        if isinstance(raw_drop_res, str) and raw_drop_res.startswith("0x") and len(raw_drop_res) >= 130:
+                            onchain_pub = decode_get_public_drop(raw_drop_res)
+                            if onchain_pub.end_time == 0:
+                                use_direct_seadrop = False
+                            else:
+                                effective_public_price = onchain_pub.mint_price
+                                if expected_price_wei == 0 and effective_public_price > 0:
+                                    for res in results:
+                                        res.status = "CANCELLED_PAID_ON_FREE"
+                                        res.error_message = f"On-chain public price is {effective_public_price / 1e18:.6f} ETH on Free stage"
+                                    await notify(f"🚨 <b>PRICE GUARD ABORT:</b> {results[0].error_message}")
+                                    return results
+                                if expected_price_wei is not None and effective_public_price > (expected_price_wei + 1000):
+                                    for res in results:
+                                        res.status = "CANCELLED_PRICE_EXCEEDED"
+                                        res.error_message = f"On-chain price ({effective_public_price}) exceeded expected ({expected_price_wei})"
+                                    await notify(f"🚨 <b>PRICE GUARD ABORT:</b> {results[0].error_message}")
+                                    return results
+                                if is_scheduled and onchain_pub.start_time > int(time.time()) and abs(onchain_pub.start_time - target_start_ts) <= 300:
+                                    target_start_ts = max(target_start_ts, onchain_pub.start_time)
+
+                                if wallets:
+                                    test_w = wallets[0]
+                                    test_qty = wallet_quantities.get(test_w.address, quantity_per_wallet)
+                                    test_cdata = encode_public_mint(
+                                        nft_contract=collection.contract_address,
+                                        minter_recipient=test_w.address,
+                                        quantity=test_qty,
+                                        fee_recipient=fee_recipient,
+                                    )
+                                    try:
+                                        await active_chain.call(
+                                            OPENSEA_SEADROP_ADDRESS,
+                                            "0x" + test_cdata.hex(),
+                                            from_address=test_w.address,
+                                            value_wei=effective_public_price * test_qty,
+                                        )
+                                    except Exception as sim_pub_ex:
+                                        sim_l = str(sim_pub_ex).lower()
+                                        if any(sel in sim_l for sel in ("0xf477d26f", "0xe651581a", "feerecipient", "creatorpayment")):
+                                            use_direct_seadrop = False
+                    except Exception:
+                        pass
+
+                if use_direct_seadrop:
+                    # Direct on-chain SeaDrop mintPublic: zero API delay, instant 100% pre-signed!
+                    for w in wallets:
+                        w_qty = wallet_quantities.get(w.address, quantity_per_wallet)
+                        cdata = encode_public_mint(
+                            nft_contract=collection.contract_address,
+                            minter_recipient=w.address,
+                            quantity=w_qty,
+                            fee_recipient=fee_recipient,
+                        )
+                        nonce = nonces[w.address]
+                        val = effective_public_price * w_qty
+                        tx_dict = {
+                            "type": 2,
+                            "chainId": chain_id,
+                            "nonce": nonce,
+                            "maxPriorityFeePerGas": gas_fees.max_priority_fee_per_gas,
+                            "maxFeePerGas": gas_fees.max_fee_per_gas,
+                            "gas": self.config.gas_limit,
+                            "to": OPENSEA_SEADROP_ADDRESS,
+                            "value": val,
+                            "data": cdata,
+                        }
+                        raw_bytes, tx_hash = w.sign_transaction(tx_dict)
+                        prepared_tx_map[w.address] = raw_bytes
+                        prepared_tx_meta[w.address] = (OPENSEA_SEADROP_ADDRESS, val, cdata)
+                        for r in results:
+                            if r.wallet.address == w.address:
+                                r.quantity = w_qty
+                                r.tx_hash = tx_hash
+                                r.explorer_url = get_tx_explorer_url(chain_id, tx_hash)
+                else:
+                    await notify("ℹ️ Custom public contract detected — authenticating for T-0 OpenSea calldata...")
+                    try:
+                        await self.opensea.authenticate_all_wallets(wallets, chain_id, collection.slug)
+                    except Exception:
+                        pass
+                    wallets_needing_t0.extend(wallets)
 
             else:
                 # Private/Allowlist: zero-spam advance calldata probe
@@ -544,9 +609,13 @@ class MintEngine:
                 if needs_os_at_t0:
                     # OpenSea unlocks allowlist calldata at T-0; 5ms lead avoids premature DropStageNotStarted errors
                     lead_seconds = min(cfg_lead, 0.005)
-                else:
-                    # Direct SeaDrop / pre-signed: small 30ms lead beats T-0 without landing in a T-1s block
+                elif chain_id == 1:
+                    # Ethereum L1 (12s blocks): small 30ms lead beats T-0 in mempool without landing in a T-1s block
                     lead_seconds = min(cfg_lead, 0.030)
+                else:
+                    # Fast L2s (Robinhood, Ink, Soneium, Elysium ~10-50ms confirmation):
+                    # Firing 30ms early lands in T-1s block and reverts with NotActive (0xd415a9ab).
+                    lead_seconds = 0.0
                 target_broadcast_time = target_start_ts - lead_seconds
 
                 rem = target_broadcast_time - time.time()
@@ -873,28 +942,30 @@ class MintEngine:
                     notify(f"✅ Dispatched {len(broadcasted)} transaction(s) in {summary_time}! Tracking receipts...")
                 )
 
-            # 7. Concurrently Track Receipts with per-wallet timing
+            # 7. Concurrently Track Receipts with per-wallet timing (and auto-retry once if scheduled Public hits T-1s NotActive)
             async def track_receipt(r: WalletMintResult) -> None:
                 if not r.tx_hash or r.status.startswith("CANCELLED") or r.status == "FAILED":
                     return
                 t0 = time.time()
-                try:
-                    rec = await active_chain.wait_for_receipt(r.tx_hash, timeout_seconds=30.0, poll_interval=0.15)
-                    r.confirm_time_seconds = round(time.time() - t0, 2)
-                    r.total_time_seconds = round(time.time() - broadcast_start, 2)
-                    if rec and not isinstance(rec, Exception):
-                        if rec.status == 1:
-                            r.status = "SUCCESS"
-                            r.gas_used = rec.gas_used
-                            r.minted_tokens = extract_minted_tokens_from_logs(
-                                getattr(rec, "logs", []) or [],
-                                r.wallet.address,
-                                preferred_contract=collection.contract_address,
-                            )
-                        else:
+                w_idx = wallet_idx_map.get(r.wallet.address, 0)
+                for r_try in range(2):
+                    try:
+                        rec = await active_chain.wait_for_receipt(r.tx_hash, timeout_seconds=30.0, poll_interval=0.15)
+                        r.confirm_time_seconds = round(time.time() - t0, 2)
+                        r.total_time_seconds = round(time.time() - broadcast_start, 2)
+                        if rec and not isinstance(rec, Exception):
+                            if rec.status == 1:
+                                r.status = "SUCCESS"
+                                r.gas_used = rec.gas_used
+                                r.minted_tokens = extract_minted_tokens_from_logs(
+                                    getattr(rec, "logs", []) or [],
+                                    r.wallet.address,
+                                    preferred_contract=collection.contract_address,
+                                )
+                                return
+
                             r.status = "REVERTED"
                             r.error_message = "Transaction reverted on-chain"
-                            # Simulate failed tx via eth_call to extract exact contract revert reason
                             meta = prepared_tx_meta.get(r.wallet.address)
                             if meta:
                                 to_addr, val_wei, cdata_bytes = meta
@@ -910,19 +981,60 @@ class MintEngine:
                                     except TypeError:
                                         await active_chain.call(to_addr, cdata_hex)
                                 except Exception as sim_ex:
-                                    d_err = decode_seadrop_error(str(sim_ex))
+                                    sim_raw = str(sim_ex)
+                                    d_err = decode_seadrop_error(sim_raw)
                                     if d_err:
                                         r.error_message = f"Reverted: {d_err}"
                                     else:
-                                        r.error_message = f"Reverted: {str(sim_ex)[:120]}"
-                    else:
-                        r.status = "UNCONFIRMED"
-                        r.error_message = "Timeout waiting for on-chain receipt"
-                except Exception as ex:
-                    r.confirm_time_seconds = round(time.time() - t0, 2)
-                    r.total_time_seconds = round(time.time() - broadcast_start, 2)
-                    r.status = "FAILED"
-                    r.error_message = str(ex)
+                                        r.error_message = f"Reverted: {sim_raw[:120]}"
+
+                                    is_not_active = ("0xd415a9ab" in sim_raw.lower()) or (
+                                        d_err and "notactive" in d_err.lower()
+                                    )
+                                    if (
+                                        r_try == 0
+                                        and is_public
+                                        and is_scheduled
+                                        and is_not_active
+                                        and time.time() < target_start_ts + 4.0
+                                    ):
+                                        await asyncio.sleep(0.20)
+                                        try:
+                                            next_nonce = nonces.get(r.wallet.address, 0) + 1
+                                            nonces[r.wallet.address] = next_nonce
+                                            retry_tx = {
+                                                "type": 2,
+                                                "chainId": chain_id,
+                                                "nonce": next_nonce,
+                                                "maxPriorityFeePerGas": gas_fees.max_priority_fee_per_gas,
+                                                "maxFeePerGas": gas_fees.max_fee_per_gas,
+                                                "gas": self.config.gas_limit,
+                                                "to": to_addr,
+                                                "value": val_wei,
+                                                "data": cdata_bytes,
+                                            }
+                                            retry_raw, retry_hash = r.wallet.sign_transaction(retry_tx)
+                                            await self._send_raw_sharded(active_chain, retry_raw, w_idx)
+                                            r.tx_hash = retry_hash
+                                            r.explorer_url = get_tx_explorer_url(chain_id, retry_hash)
+                                            r.status = "PENDING"
+                                            r.error_message = ""
+                                            print(f"[T-0] {r.wallet.label}: Retrying after early NotActive (nonce={next_nonce})")
+                                            continue
+                                        except Exception as retry_ex:
+                                            r.status = "REVERTED"
+                                            r.error_message = f"Reverted (NotActive retry failed: {retry_ex})"
+                            return
+                        else:
+                            r.status = "UNCONFIRMED"
+                            r.error_message = "Timeout waiting for on-chain receipt"
+                            return
+                    except Exception as ex:
+                        r.confirm_time_seconds = round(time.time() - t0, 2)
+                        r.total_time_seconds = round(time.time() - broadcast_start, 2)
+                        r.status = "FAILED"
+                        r.error_message = str(ex)
+                        return
 
             await asyncio.gather(*[track_receipt(r) for r in results])
 
