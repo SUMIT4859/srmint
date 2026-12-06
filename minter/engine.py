@@ -58,6 +58,8 @@ class WalletMintResult:
     os_429s: int = 0
     os_timeouts: int = 0
     os_not_started: int = 0
+    os_cached: bool = False
+    prefetched_at_offset_s: float | None = None
 
 
 class NonceTracker:
@@ -377,7 +379,67 @@ class MintEngine:
             # Prepare transactions
             prepared_tx_map: dict[str, bytes] = {}
             prepared_tx_meta: dict[str, tuple[str, int, bytes]] = {}
+            prefetched_actions: dict[str, MintAction] = {}
+            prefetched_cache: dict[str, tuple[MintAction, float]] = {}
+            pf_telemetry: dict[str, dict[str, Any]] = {}
             wallets_needing_t0: list[WalletAccount] = []
+
+            async def _cache_and_presign_action(
+                w: WalletAccount,
+                act_res: MintAction,
+                fetched_ts: float,
+            ) -> bool:
+                """Validate price guard, pre-sign, and cache calldata for instant zero-OS T-0 broadcast."""
+                r = next(res for res in results if res.wallet.address == w.address)
+                actual_q = act_res.quantity
+                r.quantity = actual_q
+                wallet_quantities[w.address] = actual_q
+
+                if expected_price_wei == 0 and act_res.value > 0:
+                    r.status = "CANCELLED_PAID_ON_FREE"
+                    r.error_message = f"Calldata required {act_res.value / 1e18:.6f} ETH on Free stage"
+                    return False
+                if expected_price_wei is not None and act_res.value > (expected_price_wei * actual_q):
+                    r.status = "CANCELLED_PRICE_EXCEEDED"
+                    r.error_message = f"Calldata value ({act_res.value}) exceeded expected ({expected_price_wei * actual_q})"
+                    return False
+
+                nonce = nonces[w.address]
+                tx_dict = {
+                    "type": 2,
+                    "chainId": chain_id,
+                    "nonce": nonce,
+                    "maxPriorityFeePerGas": gas_fees.max_priority_fee_per_gas,
+                    "maxFeePerGas": gas_fees.max_fee_per_gas,
+                    "gas": self.config.gas_limit,
+                    "to": to_checksum_address(act_res.target),
+                    "value": act_res.value,
+                    "data": act_res.calldata,
+                }
+                raw_bytes, tx_hash = await asyncio.to_thread(w.sign_transaction, tx_dict)
+                prepared_tx_map[w.address] = raw_bytes
+                prepared_tx_meta[w.address] = (
+                    to_checksum_address(act_res.target),
+                    act_res.value,
+                    act_res.calldata,
+                )
+                r.tx_hash = tx_hash
+                r.explorer_url = get_tx_explorer_url(chain_id, tx_hash)
+                r.os_cached = True
+                r.prefetched_at_offset_s = (
+                    round(max(0.0, target_start_ts - fetched_ts), 2) if target_start_ts > 0 else 0.0
+                )
+                r.calldata_time_ms = 0
+                prev_pf = pf_telemetry.get(w.address, {})
+                r.os_attempts = prev_pf.get("tries", 0) + getattr(act_res, "attempts", 1)
+                r.os_429s = prev_pf.get("c429", 0) + getattr(act_res, "count_429", 0)
+                r.os_timeouts = prev_pf.get("cto", 0) + getattr(act_res, "count_timeouts", 0)
+                r.os_not_started = prev_pf.get("cns", 0) + getattr(act_res, "count_not_started", 0)
+                r.os_last_status = "ok"
+                r.os_ip = getattr(act_res, "ip_label", prev_pf.get("ip_label", "Direct"))
+                prefetched_actions[w.address] = act_res
+                prefetched_cache[w.address] = (act_res, fetched_ts)
+                return True
 
             if is_public:
                 # Verify ERC-721 SeaDrop V1 compatibility & exact on-chain price at T-10s (zero T-0 impact);
@@ -431,7 +493,7 @@ class MintEngine:
                                         )
                                     except Exception as sim_pub_ex:
                                         sim_l = str(sim_pub_ex).lower()
-                                        if any(sel in sim_l for sel in ("0xf477d26f", "0xe651581a", "feerecipient", "creatorpayment")):
+                                        if any(sel in sim_l for sel in ("0xf477d26f", "0x8ba509a6", "0xe651581a", "feerecipient", "creatorpayment")):
                                             use_direct_seadrop = False
                     except Exception:
                         pass
@@ -534,42 +596,7 @@ class MintEngine:
                 for w, act_res in zip(wallets, prefetch_results):
                     r = next(res for res in results if res.wallet.address == w.address)
                     if isinstance(act_res, MintAction):
-                        actual_q = act_res.quantity
-                        r.quantity = actual_q
-                        wallet_quantities[w.address] = actual_q
-
-                        # Safety Net: Price Guard checks per-wallet!
-                        if expected_price_wei == 0 and act_res.value > 0:
-                            r.status = "CANCELLED_PAID_ON_FREE"
-                            r.error_message = f"Calldata required {act_res.value / 1e18:.6f} ETH on Free stage"
-                            continue
-                        if expected_price_wei is not None and act_res.value > (expected_price_wei * actual_q):
-                            r.status = "CANCELLED_PRICE_EXCEEDED"
-                            r.error_message = f"Calldata value ({act_res.value}) exceeded expected ({expected_price_wei * actual_q})"
-                            continue
-
-                        nonce = nonces[w.address]
-                        tx_dict = {
-                            "type": 2,
-                            "chainId": chain_id,
-                            "nonce": nonce,
-                            "maxPriorityFeePerGas": gas_fees.max_priority_fee_per_gas,
-                            "maxFeePerGas": gas_fees.max_fee_per_gas,
-                            "gas": self.config.gas_limit,
-                            "to": to_checksum_address(act_res.target),
-                            "value": act_res.value,
-                            "data": act_res.calldata,
-                        }
-                        raw_bytes, tx_hash = await asyncio.to_thread(w.sign_transaction, tx_dict)
-                        prepared_tx_map[w.address] = raw_bytes
-                        prepared_tx_meta[w.address] = (
-                            to_checksum_address(act_res.target),
-                            act_res.value,
-                            act_res.calldata,
-                        )
-                        r.tx_hash = tx_hash
-                        r.explorer_url = get_tx_explorer_url(chain_id, tx_hash)
-                        prefetched_actions[w.address] = act_res
+                        await _cache_and_presign_action(w, act_res, time.time())
 
                     elif isinstance(act_res, Exception):
                         err_msg = str(act_res)
@@ -616,42 +643,50 @@ class MintEngine:
                 else:
                     await notify(f"⏳ Calldata will unlock at T-0. Pipelined workers ready for {len(wallets_needing_t0)} wallet(s).")
 
-            # 5. High-Precision Countdown to T-0 with RPC & OpenSea Pre-Warmup & Smart Lead Offset
+            # 5. High-Precision Countdown to T-0 with T-5s Signed-Calldata Prefetch, T-2.5s Warmup & Smart Lead Offset
             needs_os_at_t0 = len(wallets_needing_t0) > 0
-            use_stage_gate = (
-                needs_os_at_t0
-                and len(wallets_needing_t0) > 1
-                and stage.start_timestamp > 0
-                and (target_start_ts - time.time()) > -1.5
-            )
             if target_start_ts > time.time():
                 cfg_lead = max(0.0, self.config.broadcast_lead_ms / 1000.0)
                 if needs_os_at_t0:
-                    # OpenSea unlocks allowlist calldata at T-0; 5ms lead avoids premature DropStageNotStarted errors
+                    # OpenSea unlocks allowlist/signed calldata at T-0; 5ms lead avoids premature NotActive errors
                     lead_seconds = min(cfg_lead, 0.005)
                 elif chain_id == 1:
                     # Ethereum L1 (12s blocks): small 30ms lead beats T-0 in mempool without landing in a T-1s block
                     lead_seconds = min(cfg_lead, 0.030)
                 else:
                     # Fast L2s (Robinhood, Ink, Soneium, Elysium ~10-50ms confirmation):
-                    # Firing 30ms early lands in T-1s block and reverts with NotActive (0xd415a9ab).
+                    # Firing 30ms early lands in T-1s block and reverts with NotActive (0x13da22f2).
                     lead_seconds = 0.0
                 target_broadcast_time = target_start_ts - lead_seconds
-                countdown_wake_time = (
-                    max(time.time(), target_start_ts - 0.20)
-                    if use_stage_gate and (target_start_ts - time.time()) > 0.05
-                    else target_broadcast_time
-                )
 
-                rem = countdown_wake_time - time.time()
-                # Pulse warm ALL RPCs + OpenSea sockets once at T-2.5s so TLS/TCP streams stay hot (120s keepalive)
-                # while leaving >2s before T-0 so OpenSea's rate-limit window is 100% fresh!
-                if rem > 2.6:
-                    await asyncio.sleep(max(0.0, (target_broadcast_time - time.time()) - 2.5))
+                # Wait until T-5.0s if we still have time before starting continuous prefetch
+                while not self._cancel_requested:
+                    rem_to_t5 = (target_start_ts - 5.0) - time.time()
+                    if rem_to_t5 <= 0:
+                        break
+                    await asyncio.sleep(min(0.25, rem_to_t5))
+
+                if self._cancel_requested:
+                    await notify("❌ Minting was cancelled by user before broadcast.")
+                    for r in results:
+                        r.status = "CANCELLED_BY_USER"
+                        r.error_message = "Mint was cancelled by user"
+                    return results
+
+                is_os_cl_step5 = isinstance(self.opensea, OpenSeaClient)
+                pf_fatal: set[str] = set()
+
+                async def _run_t25_warmup_once() -> None:
+                    rem_warm = (target_broadcast_time - time.time()) - 2.5
+                    if (target_broadcast_time - time.time()) <= 2.6:
+                        return
+                    if rem_warm > 0:
+                        await asyncio.sleep(rem_warm)
+                    if self._cancel_requested:
+                        return
                     try:
                         os_cl = await self.opensea.get_client()
-                        is_os_client = isinstance(self.opensea, OpenSeaClient)
-                        if is_os_client and wallets_needing_t0 and self.opensea.proxies:
+                        if is_os_cl_step5 and wallets_needing_t0 and self.opensea.proxies:
                             try:
                                 if not all(
                                     s in self.opensea._slot_latency_ms or s in self.opensea._slot_failed
@@ -668,7 +703,7 @@ class MintEngine:
                         w_clients = [await self.opensea.get_wallet_client(w.address) for w in wallets]
                         gen_hdrs = (
                             self.opensea._get_headers(slug=collection.slug, include_api_key=False)
-                            if is_os_client
+                            if is_os_cl_step5
                             else self.opensea._get_headers(slug=collection.slug)
                         )
                         warm_coros = [
@@ -686,11 +721,12 @@ class MintEngine:
                             warm_coros.append(active_chain.rpc_request("eth_blockNumber", []))
                             if active_chain.fallback_rpc_url and active_chain.fallback_rpc_url != active_chain.rpc_url:
                                 warm_coros.append(active_chain.rpc_request("eth_blockNumber", [], use_fallback=True))
-                        if is_os_client and self.opensea.api_key and len(wallets_needing_t0) <= 2:
+                        if is_os_cl_step5 and self.opensea.api_key and len(wallets_needing_t0) <= 2:
                             warm_coros.append(self.opensea.warmup_rest())
-                        if is_os_client and len(self.opensea._active_ip_slots()) > 1:
+                        if is_os_cl_step5 and len(self.opensea._active_ip_slots()) > 1:
                             warm_coros.append(self.opensea.warmup_hedge_clients(collection.slug))
-                        if needs_os_at_t0 and wallets_needing_t0:
+                        # If T-5s prefetcher isn't actively polling OpenSea (or already empty), run a single KeepAlive/Warm probe
+                        if needs_os_at_t0 and len(wallets_needing_t0) == 1 and not t5_prefetch_active:
                             w0_warm = wallets_needing_t0[0]
                             warm_coros.append(
                                 self.opensea.get_mint_action_hot(
@@ -700,13 +736,13 @@ class MintEngine:
                                     stage,
                                     max_attempts=1,
                                     single_attempt=True,
-                                    **({"skip_rest": True} if is_os_client else {}),
+                                    **({"skip_rest": True} if is_os_cl_step5 else {}),
                                 )
                             )
                         for w, w_cl in zip(wallets, w_clients):
                             w_hdrs = (
                                 self.opensea._get_headers(w.address, slug=collection.slug, include_api_key=False)
-                                if is_os_client
+                                if is_os_cl_step5
                                 else self.opensea._get_headers(w.address, slug=collection.slug)
                             )
                             warm_coros.append(w_cl.post(
@@ -717,6 +753,159 @@ class MintEngine:
                         await asyncio.gather(*[c for c in warm_coros if inspect.isawaitable(c)], return_exceptions=True)
                     except Exception:
                         pass
+
+                t5_prefetch_active = needs_os_at_t0 and bool(wallets_needing_t0) and (target_start_ts > time.time())
+
+                async def _run_t5_continuous_prefetch() -> None:
+                    t5_targets = list(wallets_needing_t0)
+                    if not t5_targets:
+                        return
+                    slot_info_t5 = (
+                        self.opensea.get_wallet_slot_indices(t5_targets, preserve_existing=True)
+                        if is_os_cl_step5
+                        else {w.address: (i, len(t5_targets)) for i, w in enumerate(t5_targets)}
+                    )
+                    stop_deadline = (target_start_ts - 0.22) if len(t5_targets) > 1 else target_broadcast_time
+
+                    async def _poll_one_wallet(w: WalletAccount) -> None:
+                        s_idx, _ = slot_info_t5.get(w.address, (0, 1))
+                        if s_idx > 0:
+                            stagger = 0.025 * s_idx
+                            if time.time() + stagger >= stop_deadline:
+                                return
+                            await asyncio.sleep(stagger)
+                        ip_sem = (
+                            self.opensea.get_ip_slot_semaphore(w.address, limit=2)
+                            if is_os_cl_step5
+                            else None
+                        )
+                        stats_rec = pf_telemetry.setdefault(
+                            w.address,
+                            {"tries": 0, "c429": 0, "cto": 0, "cns": 0, "last_status": "", "ip_label": "Direct"},
+                        )
+                        skip_kw = {"skip_rest": True} if is_os_cl_step5 else {}
+                        while (
+                            not self._cancel_requested
+                            and not any(r.status.startswith("CANCELLED") for r in results)
+                            and w.address not in prefetched_cache
+                            and w.address not in pf_fatal
+                            and time.time() < stop_deadline
+                        ):
+                            w_qty = wallet_quantities.get(w.address, quantity_per_wallet)
+
+                            async def _do_poll() -> MintAction:
+                                return await self.opensea.get_mint_action_hot(
+                                    collection,
+                                    w,
+                                    w_qty,
+                                    stage,
+                                    max_attempts=1,
+                                    retry_interval_ms=10,
+                                    single_attempt=True,
+                                    **skip_kw,
+                                )
+
+                            try:
+                                if ip_sem is not None:
+                                    async with ip_sem:
+                                        if time.time() >= stop_deadline:
+                                            break
+                                        act = await _do_poll()
+                                else:
+                                    act = await _do_poll()
+                                t_ok = time.time()
+                                stats_rec["last_status"] = "ok"
+                                stats_rec["ip_label"] = getattr(act, "ip_label", stats_rec["ip_label"])
+                                ok_guard = await _cache_and_presign_action(w, act, t_ok)
+                                if ok_guard:
+                                    r_pf = next(res for res in results if res.wallet.address == w.address)
+                                    print(
+                                        f"[T-5s] {w.label}: Prefetched calldata at "
+                                        f"T-{r_pf.prefetched_at_offset_s:.2f}s (tries={r_pf.os_attempts})"
+                                    )
+                                break
+                            except Exception as pf_ex:
+                                stats_rec["tries"] += getattr(pf_ex, "attempts", 1)
+                                stats_rec["c429"] += getattr(pf_ex, "count_429", 0)
+                                stats_rec["cto"] += getattr(pf_ex, "count_timeouts", 0)
+                                stats_rec["cns"] += getattr(pf_ex, "count_not_started", 0)
+                                stats_rec["last_status"] = getattr(pf_ex, "last_status", "err")
+                                stats_rec["ip_label"] = getattr(pf_ex, "ip_label", stats_rec["ip_label"])
+                                ex_l = str(pf_ex).lower()
+                                st_code_l = str(stats_rec["last_status"]).lower()
+                                if st_code_l == "quantityexceeded" and wallet_quantities.get(w.address, quantity_per_wallet) > 1:
+                                    wallet_quantities[w.address] -= 1
+                                    continue
+                                is_fatal_pf = (
+                                    "not on the allowlist" in ex_l
+                                    or "not eligible" in ex_l
+                                    or "cannot perform trading operations" in ex_l
+                                    or "can not perform trading operations" in ex_l
+                                    or "supply pool exhausted" in ex_l
+                                    or "allocation limit reached" in ex_l
+                                    or "bad signature" in ex_l
+                                    or "invalidsignature" in ex_l
+                                )
+                                if is_fatal_pf:
+                                    pf_fatal.add(w.address)
+                                    r_pf = next(res for res in results if res.wallet.address == w.address)
+                                    r_pf.status = "FAILED"
+                                    r_pf.error_message = str(pf_ex)
+                                    r_pf.os_attempts = stats_rec["tries"]
+                                    r_pf.os_429s = stats_rec["c429"]
+                                    r_pf.os_timeouts = stats_rec["cto"]
+                                    r_pf.os_not_started = stats_rec["cns"]
+                                    r_pf.os_last_status = stats_rec["last_status"]
+                                    r_pf.os_ip = stats_rec["ip_label"]
+                                    break
+                                if time.time() + 0.020 >= stop_deadline:
+                                    break
+                                await asyncio.sleep(0.020)
+
+                    await asyncio.gather(*[_poll_one_wallet(w) for w in t5_targets])
+
+                if t5_prefetch_active:
+                    await asyncio.gather(_run_t25_warmup_once(), _run_t5_continuous_prefetch())
+                else:
+                    await _run_t25_warmup_once()
+
+                if any(r.status.startswith("CANCELLED") for r in results):
+                    first_canc = next(r for r in results if r.status.startswith("CANCELLED"))
+                    await notify(f"🚨 <b>PRICE GUARD ABORT:</b> {first_canc.error_message}")
+                    return results
+
+                if prefetched_cache or pf_fatal:
+                    wallets_needing_t0[:] = [
+                        w for w in wallets_needing_t0
+                        if w.address not in prefetched_cache and w.address not in pf_fatal
+                    ]
+                    if len(prefetched_actions) > 1:
+                        distinct_unit_prices = {
+                            act.value // max(1, wallet_quantities.get(w_addr, 1))
+                            for w_addr, act in prefetched_actions.items()
+                        }
+                        if len(distinct_unit_prices) > 1:
+                            await notify(
+                                "🚨 <b>PRICE GUARD: MISMATCHED UNIT PRICES IN PREFETCHED CALLDATA!</b>\n"
+                                "Differing unit prices returned across wallets. Mint aborted!"
+                            )
+                            for r in results:
+                                r.status = "CANCELLED_PRICE_MISMATCH"
+                                r.error_message = "Differing unit prices returned across wallets in allowlist calldata"
+                            return results
+
+                needs_os_at_t0 = len(wallets_needing_t0) > 0
+                use_stage_gate = (
+                    needs_os_at_t0
+                    and len(wallets_needing_t0) > 1
+                    and stage.start_timestamp > 0
+                    and (target_start_ts - time.time()) > -1.5
+                )
+                countdown_wake_time = (
+                    max(time.time(), target_start_ts - 0.20)
+                    if use_stage_gate and (target_start_ts - time.time()) > 0.05
+                    else target_broadcast_time
+                )
 
                 while True:
                     if self._cancel_requested:
@@ -730,6 +919,12 @@ class MintEngine:
                         break
                     await asyncio.sleep(min(0.005, max(0.001, rem_final - 0.002)))
             else:
+                use_stage_gate = (
+                    needs_os_at_t0
+                    and len(wallets_needing_t0) > 1
+                    and stage.start_timestamp > 0
+                    and (target_start_ts - time.time()) > -1.5
+                )
                 target_broadcast_time = time.time()
 
             if self._cancel_requested:
@@ -760,25 +955,55 @@ class MintEngine:
                 t0 = time.time()
                 cur_raw = raw_bytes
                 last_err: Exception | None = None
+                cached_fallback_used = False
 
-                for b_attempt in range(2):
+                for b_attempt in range(3):
                     try:
                         await self._send_raw_sharded(active_chain, cur_raw, wallet_index)
                         r.broadcast_time_ms = int((time.time() - t0) * 1000)
-                        if is_presigned:
+                        if r.os_cached:
+                            pf_tag = (
+                                f"T-{r.prefetched_at_offset_s:.2f}s"
+                                if r.prefetched_at_offset_s is not None
+                                else "T-10s"
+                            )
+                            tries_val = r.os_attempts or os_tries
+                            last_st = r.os_last_status or "ok"
+                            ip_lbl = r.os_ip or "Direct"
+                            print(
+                                f"[T-0] {w.label}: cached=yes, prefetched_at={pf_tag}, "
+                                f"OS=0ms (tries={tries_val}, last={last_st}, ip={ip_lbl}) "
+                                f"| RPC={r.broadcast_time_ms}ms"
+                            )
+                        elif is_presigned:
                             print(f"[T-0] {w.label}: PreSigned | RPC={r.broadcast_time_ms}ms")
                         else:
                             tries_val = r.os_attempts or os_tries
                             last_st = r.os_last_status or "ok"
                             ip_lbl = r.os_ip or "Direct"
                             print(
-                                f"[T-0] {w.label}: OS={r.calldata_time_ms}ms "
+                                f"[T-0] {w.label}: cached=no, prefetched_at=none, OS={r.calldata_time_ms}ms "
                                 f"(tries={tries_val}, last={last_st}, ip={ip_lbl}) | RPC={r.broadcast_time_ms}ms"
                             )
                         return
                     except Exception as ex:
                         last_err = ex
                         err_lower = str(ex).lower()
+                        is_sig_or_cached_revert = (
+                            r.os_cached
+                            and (not cached_fallback_used)
+                            and any(
+                                k in err_lower
+                                for k in (
+                                    "signature",
+                                    "0xd855c4f4",
+                                    "0x900bb2c9",
+                                    "0xf2611aac",
+                                    "invalid signed",
+                                    "execution reverted",
+                                )
+                            )
+                        )
                         is_transient = any(
                             k in err_lower
                             for k in ("429", "timeout", "timed out", "http 50", "connect", "reset", "temporarily")
@@ -794,6 +1019,56 @@ class MintEngine:
                             )
                         )
 
+                        if is_sig_or_cached_revert:
+                            cached_fallback_used = True
+                            try:
+                                t_fb0 = time.time()
+                                fb_act = await self.opensea.get_mint_action_hot(
+                                    collection,
+                                    w,
+                                    r.quantity,
+                                    stage,
+                                    max_attempts=3,
+                                    retry_interval_ms=10,
+                                )
+                                if (expected_price_wei == 0 and fb_act.value > 0) or (
+                                    expected_price_wei is not None
+                                    and fb_act.value > (expected_price_wei * fb_act.quantity)
+                                ):
+                                    r.status = "CANCELLED_PRICE_EXCEEDED"
+                                    r.error_message = "Fallback OpenSea calldata exceeded expected price"
+                                    return
+                                fb_tx = {
+                                    "type": 2,
+                                    "chainId": chain_id,
+                                    "nonce": nonce,
+                                    "maxPriorityFeePerGas": gas_fees.max_priority_fee_per_gas,
+                                    "maxFeePerGas": gas_fees.max_fee_per_gas,
+                                    "gas": self.config.gas_limit,
+                                    "to": to_checksum_address(fb_act.target),
+                                    "value": fb_act.value,
+                                    "data": fb_act.calldata,
+                                }
+                                cur_raw, fb_hash = await asyncio.to_thread(w.sign_transaction, fb_tx)
+                                prepared_tx_meta[w.address] = (
+                                    to_checksum_address(fb_act.target),
+                                    fb_act.value,
+                                    fb_act.calldata,
+                                )
+                                r.tx_hash = fb_hash
+                                r.explorer_url = get_tx_explorer_url(chain_id, fb_hash)
+                                r.os_cached = False
+                                r.calldata_time_ms += int((time.time() - t_fb0) * 1000)
+                                r.os_attempts += getattr(fb_act, "attempts", 1)
+                                r.os_last_status = getattr(fb_act, "last_status", "refreshed")
+                                print(f"[T-0] {w.label}: Cached calldata rejected; refreshed 1 fresh OpenSea signature")
+                                continue
+                            except Exception as fb_ex:
+                                last_err = fb_ex
+                                break
+
+                        if is_sig_or_cached_revert:
+                            pass
                         if b_attempt == 0 and is_gas_err and custom_gas_usd == 0:
                             meta = prepared_tx_meta.get(w.address)
                             if meta:
@@ -1035,38 +1310,40 @@ class MintEngine:
                                     act = await _fetch_action()
                             else:
                                 act = await _fetch_action()
+                            pf_rec = pf_telemetry.get(w.address, {})
                             r.calldata_time_ms = int((time.time() - t_call_start) * 1000)
-                            r.os_attempts = getattr(act, "attempts", 1) + (
+                            r.os_attempts = getattr(act, "attempts", 1) + pf_rec.get("tries", 0) + (
                                 gate_result["tries"] if (use_stage_gate and idx == 0) else 0
                             )
                             r.os_last_status = getattr(act, "last_status", "ok")
-                            r.os_ip = getattr(act, "ip_label", "Direct")
-                            r.os_429s = getattr(act, "count_429", 0) + (
+                            r.os_ip = getattr(act, "ip_label", pf_rec.get("ip_label", "Direct"))
+                            r.os_429s = getattr(act, "count_429", 0) + pf_rec.get("c429", 0) + (
                                 gate_result["c429"] if (use_stage_gate and idx == 0) else 0
                             )
-                            r.os_timeouts = getattr(act, "count_timeouts", 0) + (
+                            r.os_timeouts = getattr(act, "count_timeouts", 0) + pf_rec.get("cto", 0) + (
                                 gate_result["cto"] if (use_stage_gate and idx == 0) else 0
                             )
-                            r.os_not_started = getattr(act, "count_not_started", 0) + (
+                            r.os_not_started = getattr(act, "count_not_started", 0) + pf_rec.get("cns", 0) + (
                                 gate_result["cns"] if (use_stage_gate and idx == 0) else 0
                             )
                             actual_qty = act.quantity
                             r.quantity = actual_qty
                             wallet_quantities[w.address] = actual_qty
                         except Exception as ex:
+                            pf_rec = pf_telemetry.get(w.address, {})
                             r.calldata_time_ms = int((time.time() - t_call_start) * 1000)
-                            r.os_attempts = getattr(ex, "attempts", 1) + (
+                            r.os_attempts = getattr(ex, "attempts", 1) + pf_rec.get("tries", 0) + (
                                 gate_result["tries"] if (use_stage_gate and idx == 0) else 0
                             )
                             r.os_last_status = getattr(ex, "last_status", "err")
-                            r.os_ip = getattr(ex, "ip_label", "Direct")
-                            r.os_429s = getattr(ex, "count_429", 0) + (
+                            r.os_ip = getattr(ex, "ip_label", pf_rec.get("ip_label", "Direct"))
+                            r.os_429s = getattr(ex, "count_429", 0) + pf_rec.get("c429", 0) + (
                                 gate_result["c429"] if (use_stage_gate and idx == 0) else 0
                             )
-                            r.os_timeouts = getattr(ex, "count_timeouts", 0) + (
+                            r.os_timeouts = getattr(ex, "count_timeouts", 0) + pf_rec.get("cto", 0) + (
                                 gate_result["cto"] if (use_stage_gate and idx == 0) else 0
                             )
-                            r.os_not_started = getattr(ex, "count_not_started", 0) + (
+                            r.os_not_started = getattr(ex, "count_not_started", 0) + pf_rec.get("cns", 0) + (
                                 gate_result["cns"] if (use_stage_gate and idx == 0) else 0
                             )
                             r.status = "FAILED"
@@ -1216,9 +1493,71 @@ class MintEngine:
                                     else:
                                         r.error_message = f"Reverted: {sim_raw[:120]}"
 
-                                    is_not_active = ("0xd415a9ab" in sim_raw.lower()) or (
-                                        d_err and "notactive" in d_err.lower()
+                                    is_not_active = (
+                                        "0x13da22f2" in sim_raw.lower()
+                                        or "0xd415a9ab" in sim_raw.lower()
+                                        or (d_err and "notactive" in d_err.lower())
                                     )
+                                    sim_or_dec_l = f"{sim_raw} {d_err}".lower()
+                                    is_cached_sig_revert = (
+                                        r_try == 0
+                                        and r.os_cached
+                                        and any(
+                                            k in sim_or_dec_l
+                                            for k in ("invalidsignature", "signaturealreadyused", "invalidsignedmintparameters", "0xd855c4f4", "0x900bb2c9", "0xf2611aac")
+                                        )
+                                    )
+                                    if is_cached_sig_revert:
+                                        try:
+                                            t_fb1 = time.time()
+                                            fb_act = await self.opensea.get_mint_action_hot(
+                                                collection,
+                                                r.wallet,
+                                                r.quantity,
+                                                stage,
+                                                max_attempts=3,
+                                                retry_interval_ms=10,
+                                            )
+                                            if (expected_price_wei == 0 and fb_act.value > 0) or (
+                                                expected_price_wei is not None
+                                                and fb_act.value > (expected_price_wei * fb_act.quantity)
+                                            ):
+                                                r.status = "CANCELLED_PRICE_EXCEEDED"
+                                                r.error_message = "Fallback OpenSea calldata exceeded expected price"
+                                                return
+                                            next_nonce = nonces.get(r.wallet.address, 0) + 1
+                                            nonces[r.wallet.address] = next_nonce
+                                            retry_tx = {
+                                                "type": 2,
+                                                "chainId": chain_id,
+                                                "nonce": next_nonce,
+                                                "maxPriorityFeePerGas": gas_fees.max_priority_fee_per_gas,
+                                                "maxFeePerGas": gas_fees.max_fee_per_gas,
+                                                "gas": self.config.gas_limit,
+                                                "to": to_checksum_address(fb_act.target),
+                                                "value": fb_act.value,
+                                                "data": fb_act.calldata,
+                                            }
+                                            retry_raw, retry_hash = await asyncio.to_thread(r.wallet.sign_transaction, retry_tx)
+                                            prepared_tx_meta[r.wallet.address] = (
+                                                to_checksum_address(fb_act.target),
+                                                fb_act.value,
+                                                fb_act.calldata,
+                                            )
+                                            await self._send_raw_sharded(active_chain, retry_raw, w_idx)
+                                            r.tx_hash = retry_hash
+                                            r.explorer_url = get_tx_explorer_url(chain_id, retry_hash)
+                                            r.status = "PENDING"
+                                            r.error_message = ""
+                                            r.os_cached = False
+                                            r.calldata_time_ms += int((time.time() - t_fb1) * 1000)
+                                            r.os_attempts += getattr(fb_act, "attempts", 1)
+                                            print(f"[T-0] {r.wallet.label}: Refreshed single signature after cached revert (nonce={next_nonce})")
+                                            continue
+                                        except Exception as fb_ex:
+                                            r.status = "REVERTED"
+                                            r.error_message = f"Reverted (Cached sig refresh failed: {fb_ex})"
+                                            return
                                     if (
                                         r_try == 0
                                         and is_public

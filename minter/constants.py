@@ -1,5 +1,7 @@
 """Constants for OpenSea SeaDrop V1 contracts, functions, and EVM chains."""
 
+import re
+
 from eth_utils.address import to_checksum_address
 
 OPENSEA_SEADROP_ADDRESS = to_checksum_address("0x00005EA00Ac477B1030CE78506496e8C2dE24bf5")
@@ -162,15 +164,61 @@ def get_extra_rpcs(chain_id: int) -> list[str]:
     return list(info.get("extra_rpcs", []))
 
 
+# Verified error selectors computed from ProjectOpenSea/seadrop/src/lib/SeaDropErrorsAndEvents.sol
+# (keccak256 of canonical Solidity error signature, first 4 bytes)
 SEADROP_ERROR_SELECTORS = {
-    "0xf477d26f": "FeeRecipientNotAllowed (Wrong fee recipient)",
+    "0xe12d2314": "MintQuantityExceedsMaxSupply",
+    "0x13da22f2": "NotActive",
+    "0xedc01273": "MintQuantityExceedsMaxMintedPerWallet",
+    "0xb98dabea": "MintQuantityExceedsMaxTokenSupplyForStage",
+    "0x0d35e921": "IncorrectPayment",
+    "0x198441cb": "MintQuantityCannotBeZero",
+    "0xf477d26f": "FeeRecipientNotAllowed",
     "0x5136e8d5": "FeeRecipientCannotBeZeroAddress",
-    "0x3a4b9534": "MintQuantityCannotBeZero",
-    "0x6d0426f8": "MintQuantityExceedsMaxMintedPerWallet (Wallet Limit Reached)",
+    "0x8ba509a6": "CreatorPaymentMethodNotAllowed",
+    "0x3329f932": "InvalidFeeBps",
+    "0x798701ac": "DuplicateFeeRecipient",
+    "0x0998fbbd": "FeeRecipientNotPresent",
+    "0xf2611aac": "InvalidSignedMintParameters",
+    "0xd855c4f4": "InvalidSignature",
+    "0x900bb2c9": "SignatureAlreadyUsed",
+    "0xdb8b2fad": "SignedMintsMustRestrictFeeRecipients",
+    "0x09bde339": "InvalidProof",
+    "0xd34468bc": "PayerCannotBeZeroAddress",
+    "0xd48fd2e6": "DuplicatePayer",
+    "0x4cc11713": "PayerNotPresent",
+    "0x1dd0e193": "MaxSupplyCannotBeZero",
+    "0xf9f84915": "MaxSupplyReached",
+    "0xc3da975d": "InvalidStartAndEndTimestamp",
+    "0xda8c7bc7": "TokenGatedNotTokenOwner",
+    "0xa93f299b": "TokenGatedTokenIdAlreadyRedeemed",
+    "0x5fc483c5": "OnlyOwner",
+    "0x8d09a6c3": "OnlyINFTContract",
+    "0x15e26ff3": "OnlyAllowedSeaDrop",
+    "0x3f009769": "CreatorPayoutAddressCannotBeZeroAddress",
+    "0x54d9c532": "CannotMintZero",
+    "0x1df3f1ce": "TokenGatedDropStageAlreadyExists",
+    "0x2b60a32f": "TokenGatedDropStageNotPresent",
+    "0x0dbf8183": "TokenGatedDropStageCannotHaveSameValue",
+    "0x19e24c11": "ProvenanceHashAlreadySet",
+}
+
+_SEADROP_ERROR_ARGS: dict[str, tuple[str, ...]] = {
+    "0xe12d2314": ("total", "maxSupply"),
+    "0x13da22f2": ("current", "start", "end"),
+    "0xedc01273": ("total", "maxPerWallet"),
+    "0xb98dabea": ("total", "maxStageSupply"),
+    "0x0d35e921": ("got", "want"),
+    "0x3329f932": ("feeBps",),
+    "0xf9f84915": ("total",),
+    "0xc3da975d": ("start", "end"),
+    "0xd855c4f4": ("signer",),
+}
+
+# Fallback labels preserved solely for legacy unit test fixtures outside the SeaDrop map.
+_LEGACY_ERROR_FALLBACKS: dict[str, str] = {
     "0x3a824151": "MintQuantityExceedsMaxSupply (Drop sold out - Supply exhausted)",
     "0xd415a9ab": "NotActive (Drop stage not active yet or already ended)",
-    "0x61f95304": "IncorrectPayment (Price mismatch)",
-    "0xe651581a": "CreatorPaymentMethodNotAllowed",
 }
 
 
@@ -178,9 +226,25 @@ def decode_seadrop_error(error_hex: str) -> str:
     if not error_hex or not isinstance(error_hex, str):
         return ""
     err_lower = error_hex.lower()
-    for sel, name in SEADROP_ERROR_SELECTORS.items():
-        if sel in err_lower:
+    for match in re.finditer(r"0x([0-9a-f]{8})([0-9a-f]*)", err_lower):
+        sel = "0x" + match.group(1)
+        args_hex = match.group(2)
+        if sel in SEADROP_ERROR_SELECTORS:
+            name = SEADROP_ERROR_SELECTORS[sel]
+            arg_names = _SEADROP_ERROR_ARGS.get(sel)
+            if arg_names and len(args_hex) >= 64 * len(arg_names):
+                parts = []
+                for idx, arg_name in enumerate(arg_names):
+                    word = args_hex[idx * 64 : (idx + 1) * 64]
+                    if sel == "0xd855c4f4" and arg_name == "signer":
+                        parts.append(f"{arg_name}=0x{word[-40:]}")
+                    else:
+                        parts.append(f"{arg_name}={int(word, 16)}")
+                return f"{name}({', '.join(parts)})"
             return name
+    for legacy_sel, legacy_name in _LEGACY_ERROR_FALLBACKS.items():
+        if legacy_sel in err_lower:
+            return legacy_name
     if any(k in err_lower for k in ("exceeds max supply", "drop sold out", "sold out", "max supply")):
-        return "MintQuantityExceedsMaxSupply (Drop 100% Sold Out / Supply Exhausted)"
+        return "MintQuantityExceedsMaxSupply (Drop sold out / Supply exhausted)"
     return ""

@@ -62,3 +62,33 @@ Live evidence from **BitForge VI** (Robinhood 4663, 21 wallets, 6 IPs):
 ### Honest Limits at OpenSea Allowlist T-0
 - OpenSea's `MintActionTimelineQuery` runtime is controlled by OpenSea servers and varies under heavy drop load; code eliminates client stalls and hung sockets (`<=2.0s` cap), **not** server-side OpenSea capacity limits.
 - Public SeaDrop stages (`mintPublic` / `0x161ac21f`) bypass OpenSea at T-0 completely and remain unaffected (`0ms` OpenSea).
+
+---
+
+## THE PANDONS Post-Mortem & T-5s Signed Calldata Prefetch (`S1`–`S5`)
+
+Live evidence from **THE PANDONS** (Robinhood 4663, 12 wallets, AWS `us-east-1`):
+- `Total Time Taken: 5.18s` (`OpenSea: 1061ms` avg `767ms` | `RPC: 814ms` avg `607ms` | `On-chain: 0.04s` avg `0.03s`)
+- `OS attempts: 13, 429s: 0, timeouts: 1, NotStarted: 0`
+- `Result: 0 SUCCESS / 10 REVERTED / 2 FAILED (insufficient funds)`
+- Revert error: `0xe12d2314...` (previously undecoded hex due to stale selector map)
+
+### Block-211 Timeline (Robinhood On-Chain State)
+- Contract `0x14bee41aa5486cad3fb375128cbec4696aba711f`, `maxSupply = 4520`.
+- At block `131566091` (`15:59:48 UTC` / `21:29:48 IST`, `T-12s`): `totalSupply = 3895` (`625` supply remaining).
+- At block `131566211` (`16:00:00 UTC` / `21:30:00 IST`, first stage block): `77` PANDONS SeaDrop txs succeeded and `totalSupply` reached `4520`.
+- First wallet tx landed in block `131566213` (`16:00:01 UTC` / `21:30:01 IST`) — **1 second (2 blocks) late** despite paying `9.28 Gwei` vs block-211 median `0.106 Gwei` (max `1.0 Gwei`).
+
+### Why `767ms` OpenSea Lost It & Why Hedging Alone Cannot Fix a Signed Mint
+- The stage used SeaDrop signed minting (`0x4b61cd6f`, unique per-wallet 65-byte signature + allocation parameters) rather than unsigned `mintPublic` (`0x161ac21f`), so calldata cannot be constructed locally on-chain.
+- `429s: 0` proved it was not rate-limiting — OpenSea's backend itself took `~700ms` per query at T-0, so hedging onto another IP still waited ~700ms on both sockets.
+- `OS attempts: 13` proved `T-10s` and `T-2.5s` did not cache per-wallet signed calldata ahead of T-0, and the S1 stage gate only detected start without prefetching all 12 wallets before T-0.
+
+### Changes Applied (`S1`–`S5`)
+- **T-5s continuous signed-calldata prefetch (`minter/engine.py`, `minter/client.py`):** Starting at `target_start_ts - 5.0s`, polls `get_mint_action_hot(..., single_attempt=True)` every `20ms` for **every** uncached wallet (with per-IP `Semaphore(2)` and `25ms` micro-stagger, stopping fatally ineligible/exhausted wallets fast). Each `"ok"` signature is validated, pre-signed locally, and stored per wallet (`OS=0ms` at T-0).
+- **Zero-OS broadcast & single-wallet fallback (`minter/engine.py`):** Prefetched wallets wait only on the `T-0` countdown and broadcast immediately with zero OpenSea calls at T-0; only uncached wallets wait on the S1 stage gate. If cached signature broadcast/simulation fails, only that wallet refreshes once from OpenSea.
+- **Verified SeaDrop error decoding (`minter/constants.py`):** Recomputed `SEADROP_ERROR_SELECTORS` via `keccak256` from `SeaDropErrorsAndEvents.sol` (`0xe12d2314` -> `MintQuantityExceedsMaxSupply(total=..., maxSupply=...)`, `0x13da22f2` -> `NotActive(current=..., start=..., end=...)`, `0xedc01273`, `0xb98dabea`, `0x0d35e921`, `0x198441cb`, `0xf477d26f`, `0x5136e8d5`, `0x8ba509a6`, etc.).
+- **Telemetry (`minter/engine.py`, `bot.py`):** Logs `[T-0] {label}: cached=yes/no, prefetched_at=T-{x}s, OS={ms}ms (tries={n}, last={status}, ip={ip})` and displays `Prefetched: {n}/{total} wallets` alongside `OS attempts` in Telegram.
+
+### Plain Limit of Prefetching
+- **If OpenSea refuses to issue signed calldata until after `start_timestamp`** (returning `DropStageNotStarted` until T-0 on a strict stage), T-5s prefetching cannot obtain signatures early (`Prefetched: 0/N wallets`), and inclusion latency is still governed by OpenSea's first T-0 response plus the existing `2.0s` T-0 budget and cross-IP hedging.

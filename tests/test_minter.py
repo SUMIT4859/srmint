@@ -2289,8 +2289,10 @@ def test_single_t10_probe_smart_wave_and_telegram_proxies():
         engine = MintEngine(cfg, mock_chain, os_client)
         results = await engine.execute_mint(coll, stage, wallets, quantity_per_wallet=1)
         assert all(r.status == "SUCCESS" for r in results)
-        # Only W1 probed at T-10s with skip_rest=True!
-        assert len(t10_probes) == 1 and t10_probes[0] == ("W1", True), f"Expected single W1 probe, got {t10_probes}"
+        # T-10 initial probe still targets W1 first with skip_rest=True (before T-5s continuous prefetching starts)
+        assert len(t10_probes) >= 1 and t10_probes[0] == ("W1", True) and all(
+            sr is True for _, sr in t10_probes
+        ), f"Expected initial W1 T-10 probe with skip_rest=True, got {t10_probes[:5]}"
         # Hedging disabled for all 8 wallets on crowded single IP!
         assert all(f is False for f in t0_hedging_flags)
         # Wave 2 (W6-W8) staggered slightly after Wave 1 (W1-W5)
@@ -4244,7 +4246,7 @@ def test_t25_real_gql_warmup_jwt_reuse_and_slot_pruning():
         res3 = await eng.execute_mint(coll, sched_stage, [w1], quantity_per_wallet=1)
         assert res3[0].status == "SUCCESS"
         single_probes = [p for p in probe_calls if p[1] is True]
-        assert len(single_probes) == 2 and all(p == ("JW1", True, True) for p in single_probes), probe_calls
+        assert len(single_probes) >= 2 and all(p == ("JW1", True, True) for p in single_probes), probe_calls[:5]
 
     asyncio.run(run_test())
 
@@ -4365,7 +4367,348 @@ def test_per_ip_semaphore_concurrency_and_fast_wallets_menu():
     asyncio.run(run_chunk_and_wallets())
 
 
+def test_signed_stage_t5_prefetch_caches_and_skips_t0_opensea():
+    """Verify T-5s polling caches signed calldata per wallet so T-0 broadcasts with zero OpenSea calls and falls back once on cached sig error."""
+    from unittest.mock import patch
+    from bot import TelegramBot
+    from minter.chain import GasFees
+    from minter.client import CollectionInfo, DropStage, MintAction, OpenSeaClient, WalletEligibility
+    from minter.engine import MintEngine, NonceTracker
+    from minter.wallet import WalletAccount, WalletManager
+
+    NonceTracker.reset()
+
+    async def run_test():
+        cfg = AppConfig()
+        cfg.broadcast_lead_ms = 0
+        w1 = WalletAccount("0x" + "1" * 64, label="PW1")
+        coll = CollectionInfo(
+            name="Pandons", slug="pandons", contract_address="0x14bee41aa5486cad3fb375128cbec4696aba711f",
+            image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=3895, max_supply=4520, stages=[],
+        )
+        start_ts = time.time() + 0.55
+        stage = DropStage(
+            uuid="s_signed", label="SignedStage", stage_type="SIGNED_PRESALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=start_ts, end_timestamp=start_ts + 300,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+        os_cl = OpenSeaClient()
+        os_cl.authenticate_all_wallets = AsyncMock()
+        t0_non_single_calls: list[float] = []
+        single_calls = {"n": 0}
+        signed_payload = bytes.fromhex("4b61cd6f") + b"\xaa" * 64
+
+        async def mock_hot(c, w, qty, stg, **kwargs):
+            if kwargs.get("single_attempt"):
+                single_calls["n"] += 1
+                if single_calls["n"] == 1:
+                    raise RuntimeError("Waiting for OpenSea stage activation...")  # T-10 fails
+                return MintAction(
+                    target="0x00005EA00Ac477B1030CE78506496e8C2dE24bf5",
+                    value=0, calldata=signed_payload, attempts=1, last_status="ok", ip_label="Direct",
+                )
+            t0_non_single_calls.append(time.time())
+            return MintAction(
+                target="0x00005EA00Ac477B1030CE78506496e8C2dE24bf5",
+                value=0, calldata=b"\xbb" * 68, attempts=1,
+            )
+
+        os_cl.get_mint_action_hot = mock_hot
+        mock_chain = MagicMock()
+        mock_chain.rpc_url = "https://rpc.example.com"
+        mock_chain.fallback_rpc_url = ""
+        mock_chain.timeout_seconds = 5.0
+        mock_chain.get_chain_id = AsyncMock(return_value=4663)
+        mock_chain.get_balances_batch = AsyncMock(return_value={w1.address: int(1e18)})
+        mock_chain.get_nonces_batch = AsyncMock(return_value={w1.address: 1})
+        mock_chain.get_gas_fees = AsyncMock(return_value=GasFees(20_000_000, 2_000_000, 27_000_000))
+        bcast_times: list[float] = []
+        mock_chain.broadcast_raw_transaction = AsyncMock(
+            side_effect=lambda raw, **kw: bcast_times.append(time.time()) or "0x" + "1" * 64
+        )
+        mock_chain.wait_for_receipt = AsyncMock(return_value=MagicMock(status=1, gas_used=120000, logs=[]))
+
+        eng = MintEngine(cfg, mock_chain, os_cl)
+        res = await eng.execute_mint(coll, stage, [w1], quantity_per_wallet=1)
+        assert res[0].status == "SUCCESS"
+        assert res[0].os_cached is True
+        assert res[0].calldata_time_ms == 0
+        assert res[0].prefetched_at_offset_s is not None and res[0].prefetched_at_offset_s > 0
+        assert len(t0_non_single_calls) == 0, f"Expected ZERO T-0 OpenSea calls for prefetched wallet, got {t0_non_single_calls}"
+        assert bcast_times and bcast_times[0] >= start_ts - 0.015, "Must still wait for T-0 start before broadcasting cached calldata"
+
+        # Verify bot Final Mint Results shows Prefetched: 1/1 wallets + OS attempts
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bcfg = AppConfig()
+            bcfg.telegram_bot_token = "fake:tok"
+            bcfg._config_path = str(tmp / "config.json")
+            wm = WalletManager(str(tmp / "wallets.json"))
+            wb = wm.add_wallet("0x" + "1" * 64, label="PW1")
+            bot = TelegramBot(bcfg, wm)
+            bot.chain = MagicMock()
+            bot.chain.get_eth_price_usd = AsyncMock(return_value=2500.0)
+            sent: list[str] = []
+            bot.send_message = AsyncMock(side_effect=lambda cid, txt, **kw: sent.append(txt) or len(sent))
+            bot.edit_message = AsyncMock()
+            bot.delete_message = AsyncMock()
+            with patch("minter.engine.MintEngine.execute_mint", AsyncMock(return_value=res)):
+                await bot.handle_mint_launch(
+                    1, 2, job_id="pandons_pf",
+                    session={
+                        "collection": coll, "selected_stage": stage, "quantity": 1, "selected_wallets": [wb],
+                        "eligibility_cache": {(stage.uuid, wb.address): WalletEligibility(is_eligible=True, max_mintable=1)},
+                    },
+                )
+            summary = next(m for m in sent if "Final Mint Results" in m)
+            assert "Prefetched: 1/1 wallets" in summary and "OS attempts:" in summary, summary
+
+        # Verify single-wallet cached signature fallback when cached signature fails at broadcast
+        NonceTracker.reset()
+        mock_chain.get_nonces_batch = AsyncMock(return_value={w1.address: 2})
+        single_calls["n"] = 0
+        fallback_calls = {"n": 0}
+        bcast_count = {"n": 0}
+
+        async def mock_hot_with_fb(c, w, qty, stg, **kwargs):
+            if kwargs.get("single_attempt"):
+                single_calls["n"] += 1
+                if single_calls["n"] == 1:
+                    raise RuntimeError("Waiting for OpenSea stage activation...")
+                return MintAction(target="0x00005EA00Ac477B1030CE78506496e8C2dE24bf5", value=0, calldata=signed_payload)
+            fallback_calls["n"] += 1
+            return MintAction(target="0x00005EA00Ac477B1030CE78506496e8C2dE24bf5", value=0, calldata=b"\x99" * 68)
+
+        async def rej_then_ok_bcast(raw, **kw):
+            bcast_count["n"] += 1
+            if bcast_count["n"] == 1:
+                raise RuntimeError("execution reverted: 0xd855c4f4 InvalidSignature")
+            return "0x" + "2" * 64
+
+        os_cl.get_mint_action_hot = mock_hot_with_fb
+        mock_chain.broadcast_raw_transaction = rej_then_ok_bcast
+        start_ts2 = time.time() + 0.55
+        stage2 = DropStage(
+            uuid="s_sig_fb", label="SignedStage", stage_type="SIGNED_PRESALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=start_ts2, end_timestamp=start_ts2 + 300,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+        res_fb = await eng.execute_mint(coll, stage2, [w1], quantity_per_wallet=1)
+        assert res_fb[0].status == "SUCCESS"
+        assert fallback_calls["n"] == 1, f"Expected exactly 1 fresh OS fallback call, got {fallback_calls['n']}"
+
+    asyncio.run(run_test())
+
+
+def test_mixed_prefetch_and_uncached_falls_back_to_gate_without_blocking():
+    """Verify uncached wallets fall back to gate+hedging while cached & dead wallets behave cleanly."""
+    from minter.chain import GasFees
+    from minter.client import CollectionInfo, DropStage, MintAction, OpenSeaClient
+    from minter.engine import MintEngine, NonceTracker
+    from minter.wallet import WalletAccount
+
+    NonceTracker.reset()
+
+    async def run_test():
+        cfg = AppConfig()
+        cfg.broadcast_lead_ms = 0
+        proxies = ["http://u:p@10.0.1.1:8000", "http://u:p@10.0.1.2:8000"]
+        w1 = WalletAccount("0x" + "1" * 64, label="MW1")  # Prefetched during T-5s
+        w2 = WalletAccount("0x" + "2" * 64, label="MW2")  # Uncached -> gate + T-0
+        w3 = WalletAccount("0x" + "3" * 64, label="MW3")  # Uncached -> T-0 after W2 gate
+        w4 = WalletAccount("0x" + "4" * 64, label="MW4")  # Fatal error during T-5s -> stops polling fast
+        wallets = [w1, w2, w3, w4]
+        coll = CollectionInfo(
+            name="MixDrop", slug="mix-drop", contract_address="0x" + "5" * 40,
+            image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=0, max_supply=100, stages=[],
+        )
+        start_ts = time.time() + 0.65
+        stage = DropStage(
+            uuid="s_mix", label="Mix", stage_type="SIGNED_PRESALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=start_ts, end_timestamp=start_ts + 200,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+        os_cl = OpenSeaClient(proxies=proxies)
+        os_cl.authenticate_all_wallets = AsyncMock()
+        w1_t5_ok = {"done": False}
+        w4_polls = {"n": 0}
+        gate_calls: list[tuple[str, bool | None]] = []
+
+        async def mix_hot(c, w, qty, stg, **kwargs):
+            if kwargs.get("single_attempt"):
+                if w.label == "MW4":
+                    w4_polls["n"] += 1
+                    raise RuntimeError("Wallet is not on the Allowlist / Not eligible for this private stage")
+                if w.label == "MW1" and w1_t5_ok["done"]:
+                    return MintAction(target="0x" + "8" * 40, value=0, calldata=b"\x11\x22")
+                if w.label == "MW1":
+                    w1_t5_ok["done"] = True
+                raise RuntimeError("Waiting for OpenSea stage activation...")
+            gate_calls.append((w.label, kwargs.get("allow_hedging")))
+            if w.label == "MW2":
+                await asyncio.sleep(0.02)
+            return MintAction(target="0x" + "8" * 40, value=0, calldata=b"\x33\x44")
+
+        os_cl.get_mint_action_hot = mix_hot
+        mock_chain = MagicMock()
+        mock_chain.rpc_url = "https://rpc.example.com"
+        mock_chain.fallback_rpc_url = ""
+        mock_chain.timeout_seconds = 5.0
+        mock_chain.get_chain_id = AsyncMock(return_value=4663)
+        mock_chain.get_balances_batch = AsyncMock(return_value={w.address: int(1e18) for w in wallets})
+        mock_chain.get_nonces_batch = AsyncMock(return_value={w.address: 0 for w in wallets})
+        mock_chain.get_gas_fees = AsyncMock(return_value=GasFees(20_000_000, 2_000_000, 27_000_000))
+        mock_chain.broadcast_raw_transaction = AsyncMock(return_value="0x" + "c" * 64)
+        mock_chain.wait_for_receipt = AsyncMock(return_value=MagicMock(status=1, gas_used=120000, logs=[]))
+
+        eng = MintEngine(cfg, mock_chain, os_cl)
+        res = await eng.execute_mint(coll, stage, wallets, quantity_per_wallet=1)
+        assert res[0].status == "SUCCESS" and res[0].os_cached is True
+        assert res[1].status == "SUCCESS" and res[1].os_cached is False
+        assert res[2].status == "SUCCESS" and res[2].os_cached is False
+        assert res[3].status == "FAILED" and w4_polls["n"] == 1, f"Fatal MW4 should stop polling after 1 try, got {w4_polls['n']}"
+        assert not any(lbl == "MW1" for lbl, _ in gate_calls), f"MW1 cached should not call T-0 gate/OS: {gate_calls}"
+        assert any(lbl == "MW3" and hed is True for lbl, hed in gate_calls), f"Uncached MW3 should retain T-0 hedging: {gate_calls}"
+
+    asyncio.run(run_test())
+
+
+def test_verified_seadrop_error_selectors_and_decode_uint256_args():
+    """Verify P4/S4 keccak-verified SEADROP_ERROR_SELECTORS and 0xe12d2314 + arg decoding through engine revert."""
+    from eth_abi import encode as abi_encode
+    from minter.chain import GasFees
+    from minter.client import CollectionInfo, DropStage, MintAction, OpenSeaClient
+    from minter.constants import SEADROP_ERROR_SELECTORS, decode_seadrop_error
+    from minter.engine import MintEngine, NonceTracker
+    from minter.wallet import WalletAccount
+
+    for bad_old in ("0x3a824151", "0xd415a9ab", "0x3a4b9534", "0x6d0426f8", "0x61f95304", "0xe651581a"):
+        assert bad_old not in SEADROP_ERROR_SELECTORS, f"Stale wrong selector {bad_old} should be removed"
+    for good in ("0xe12d2314", "0x13da22f2", "0xedc01273", "0xb98dabea", "0x0d35e921", "0x198441cb", "0xf477d26f", "0x5136e8d5", "0x8ba509a6"):
+        assert good in SEADROP_ERROR_SELECTORS, f"Missing verified selector {good}"
+
+    raw_max_sup = "0xe12d2314" + abi_encode(["uint256", "uint256"], [4521, 4520]).hex()
+    assert decode_seadrop_error(f"RPC Error [eth_call]: execution reverted (data: {raw_max_sup})") == "MintQuantityExceedsMaxSupply(total=4521, maxSupply=4520)"
+
+    raw_not_active = "0x13da22f2" + abi_encode(["uint256", "uint256", "uint256"], [1796572799, 1796572800, 1796580000]).hex()
+    assert decode_seadrop_error(raw_not_active) == "NotActive(current=1796572799, start=1796572800, end=1796580000)"
+
+    NonceTracker.reset()
+
+    async def run_engine_revert():
+        cfg = AppConfig()
+        cfg.broadcast_lead_ms = 0
+        w = WalletAccount("0x" + "5" * 64, label="REV1")
+        coll = CollectionInfo(
+            name="Pandons", slug="pandons", contract_address="0x14bee41aa5486cad3fb375128cbec4696aba711f",
+            image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=4520, max_supply=4520, stages=[],
+        )
+        stage = DropStage(
+            uuid="s_rev", label="SignedStage", stage_type="SIGNED_PRESALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=0, end_timestamp=2147483647,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+        os_cl = OpenSeaClient()
+        os_cl.authenticate_all_wallets = AsyncMock()
+        os_cl.get_mint_action_hot = AsyncMock(return_value=MintAction(target="0x" + "8" * 40, value=0, calldata=b"\x4b\x61\xcd\x6f"))
+        mock_chain = MagicMock()
+        mock_chain.rpc_url = "https://rpc.example.com"
+        mock_chain.fallback_rpc_url = ""
+        mock_chain.timeout_seconds = 5.0
+        mock_chain.get_chain_id = AsyncMock(return_value=4663)
+        mock_chain.get_balances_batch = AsyncMock(return_value={w.address: int(1e18)})
+        mock_chain.get_nonces_batch = AsyncMock(return_value={w.address: 0})
+        mock_chain.get_gas_fees = AsyncMock(return_value=GasFees(20_000_000, 2_000_000, 27_000_000))
+        mock_chain.broadcast_raw_transaction = AsyncMock(return_value="0x" + "f" * 64)
+        mock_chain.wait_for_receipt = AsyncMock(return_value=MagicMock(status=0, gas_used=45000, logs=[]))
+        mock_chain.call = AsyncMock(side_effect=RuntimeError(f"RPC Error [eth_call]: execution reverted (data: {raw_max_sup})"))
+        eng = MintEngine(cfg, mock_chain, os_cl)
+        res = await eng.execute_mint(coll, stage, [w], quantity_per_wallet=1)
+        assert res[0].status == "REVERTED"
+        assert res[0].error_message == "Reverted: MintQuantityExceedsMaxSupply(total=4521, maxSupply=4520)", res[0].error_message
+
+    asyncio.run(run_engine_revert())
+
+
+def test_prefetched_wallet_never_held_by_stage_gate():
+    """Verify S3: prefetched wallet broadcasts at T-0 without waiting on a slow/stalled stage gate for uncached wallets."""
+    from minter.chain import GasFees
+    from minter.client import CollectionInfo, DropStage, MintAction, OpenSeaClient
+    from minter.engine import MintEngine, NonceTracker
+    from minter.wallet import WalletAccount
+
+    NonceTracker.reset()
+
+    async def run_test():
+        cfg = AppConfig()
+        cfg.broadcast_lead_ms = 0
+        proxies = ["http://u:p@10.0.1.1:8000", "http://u:p@10.0.1.2:8000"]
+        w_cached = WalletAccount("0x" + "1" * 64, label="CACHED")
+        w_gate1 = WalletAccount("0x" + "2" * 64, label="UNCACHED1")
+        w_gate2 = WalletAccount("0x" + "3" * 64, label="UNCACHED2")
+        wallets = [w_cached, w_gate1, w_gate2]
+        coll = CollectionInfo(
+            name="NoBlock", slug="no-block", contract_address="0x" + "5" * 40,
+            image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=0, max_supply=100, stages=[],
+        )
+        start_ts = time.time() + 0.50
+        stage = DropStage(
+            uuid="s_noblock", label="SignedStage", stage_type="SIGNED_PRESALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=start_ts, end_timestamp=start_ts + 200,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+        os_cl = OpenSeaClient(proxies=proxies)
+        os_cl.authenticate_all_wallets = AsyncMock()
+        cached_probe_seen = {"n": 0}
+
+        async def hot_with_slow_gate(c, w, qty, stg, **kwargs):
+            if kwargs.get("single_attempt"):
+                if w.label == "CACHED":
+                    cached_probe_seen["n"] += 1
+                    if cached_probe_seen["n"] >= 2:
+                        return MintAction(target="0x" + "8" * 40, value=0, calldata=b"\x11\x11")
+                raise RuntimeError("Waiting for OpenSea stage activation...")
+            # Uncached gate stalls for 450ms at T-0!
+            if w.label == "UNCACHED1":
+                await asyncio.sleep(0.45)
+            return MintAction(target="0x" + "8" * 40, value=0, calldata=b"\x22\x22")
+
+        os_cl.get_mint_action_hot = hot_with_slow_gate
+        mock_chain = MagicMock()
+        mock_chain.rpc_url = "https://rpc.example.com"
+        mock_chain.fallback_rpc_url = ""
+        mock_chain.timeout_seconds = 5.0
+        mock_chain.get_chain_id = AsyncMock(return_value=4663)
+        mock_chain.get_balances_batch = AsyncMock(return_value={w.address: int(1e18) for w in wallets})
+        mock_chain.get_nonces_batch = AsyncMock(return_value={w.address: 0 for w in wallets})
+        mock_chain.get_gas_fees = AsyncMock(return_value=GasFees(20_000_000, 2_000_000, 27_000_000))
+        bcast_by_calldata: dict[bytes, float] = {}
+
+        async def cap_bcast(raw, **kw):
+            bcast_by_calldata[raw] = time.time()
+            return "0x" + f"{len(bcast_by_calldata):064x}"
+
+        mock_chain.broadcast_raw_transaction = cap_bcast
+        mock_chain.wait_for_receipt = AsyncMock(return_value=MagicMock(status=1, gas_used=120000, logs=[]))
+
+        eng = MintEngine(cfg, mock_chain, os_cl)
+        res = await eng.execute_mint(coll, stage, wallets, quantity_per_wallet=1)
+        assert all(r.status == "SUCCESS" for r in res)
+        ordered_ts = list(bcast_by_calldata.values())
+        assert len(ordered_ts) == 3
+        assert ordered_ts[0] < start_ts + 0.05, f"Cached wallet must broadcast right at T-0, offset={ordered_ts[0] - start_ts:.3f}s"
+        assert ordered_ts[1] - ordered_ts[0] >= 0.20, (
+            f"Cached wallet should broadcast immediately at T-0 (~250ms+ before slow 450ms gate starting at T-0.2s); diff={ordered_ts[1] - ordered_ts[0]:.3f}s"
+        )
+
+    asyncio.run(run_test())
+
+
 if __name__ == "__main__":
+    test_signed_stage_t5_prefetch_caches_and_skips_t0_opensea()
+    test_mixed_prefetch_and_uncached_falls_back_to_gate_without_blocking()
+    test_verified_seadrop_error_selectors_and_decode_uint256_args()
+    test_prefetched_wallet_never_held_by_stage_gate()
     test_t0_stage_gate_and_fast_fail_and_telemetry()
     test_cross_ip_hedging_75ms_and_emergency_rest()
     test_t25_real_gql_warmup_jwt_reuse_and_slot_pruning()

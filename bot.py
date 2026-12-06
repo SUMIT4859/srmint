@@ -757,13 +757,19 @@ class TelegramBot:
         else:
             summary_lines.append("")
 
+        prefetched_count = sum(1 for r in results if getattr(r, "os_cached", False))
         total_os_attempts = sum(getattr(r, "os_attempts", 0) for r in results)
         total_os_429 = sum(getattr(r, "os_429s", 0) for r in results)
         total_os_timeouts = sum(getattr(r, "os_timeouts", 0) for r in results)
         total_os_not_started = sum(getattr(r, "os_not_started", 0) for r in results)
-        used_os = total_os_attempts > 0 or max((getattr(r, "calldata_time_ms", 0) for r in results), default=0) > 0
+        used_os = (
+            total_os_attempts > 0
+            or prefetched_count > 0
+            or max((getattr(r, "calldata_time_ms", 0) for r in results), default=0) > 0
+        )
         if used_os:
             summary_lines.append(
+                f"Prefetched: {prefetched_count}/{len(results)} wallets\n"
                 f"OS attempts: {total_os_attempts}, 429s: {total_os_429}, "
                 f"timeouts: {total_os_timeouts}, NotStarted: {total_os_not_started}\n"
             )

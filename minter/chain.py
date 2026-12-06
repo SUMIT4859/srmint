@@ -664,7 +664,7 @@ class ChainClient:
                 # Prefer concrete EVM/balance/gas rejection over generic 429/network timeouts
                 for err in errors:
                     el = str(err).lower()
-                    if not any(t in el for t in ("http 429", "429", "timeout", "connect")):
+                    if not any(t in el for t in ("http 429", "429", "http 50", "timeout", "connect")):
                         raise err
                 raise errors[0]
             raise RuntimeError("Broadcast failed on all endpoints")

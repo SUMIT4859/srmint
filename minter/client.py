@@ -1630,7 +1630,12 @@ class OpenSeaClient:
             _at_t0 = bool(stage.start_timestamp) and (
                 stage.start_timestamp - 1.0 <= now_t0 <= stage.start_timestamp + 1.5
             )
-            gql_req_timeout = 1.0 if _at_t0 else None
+            _in_prefetch = (
+                bool(stage.start_timestamp)
+                and single_attempt
+                and (stage.start_timestamp - 5.5 <= now_t0 <= stage.start_timestamp + 1.5)
+            )
+            gql_req_timeout = 1.0 if (_at_t0 or _in_prefetch) else None
             use_rest = (
                 ((not skip_rest and not _at_t0) or force_rest_race)
                 and bool(self.api_key)
@@ -1845,7 +1850,7 @@ class OpenSeaClient:
 
             if status == "auth_retry":
                 self.invalidate_wallet_auth(wallet.address)
-                if not stage.is_public and not single_attempt and attempt <= attempts:
+                if not stage.is_public and attempt <= attempts:
                     try:
                         await self.authenticate_wallet(wallet, collection.chain_id, collection.slug)
                     except Exception:
