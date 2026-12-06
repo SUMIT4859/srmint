@@ -2289,10 +2289,11 @@ def test_single_t10_probe_smart_wave_and_telegram_proxies():
         engine = MintEngine(cfg, mock_chain, os_client)
         results = await engine.execute_mint(coll, stage, wallets, quantity_per_wallet=1)
         assert all(r.status == "SUCCESS" for r in results)
-        # T-10 initial probe still targets W1 first with skip_rest=True (before T-5s continuous prefetching starts)
-        assert len(t10_probes) >= 1 and t10_probes[0] == ("W1", True) and all(
-            sr is True for _, sr in t10_probes
-        ), f"Expected initial W1 T-10 probe with skip_rest=True, got {t10_probes[:5]}"
+        # Anti-spam check: BEFORE OpenSea unlocks at T-0, ONLY Wallet #1 is probed (never W2..W8!)
+        # and at a bounded <=100ms cadence (1 <= len <= 12 over ~1s) with skip_rest=True
+        assert 1 <= len(t10_probes) <= 12 and all(
+            item == ("W1", True) for item in t10_probes
+        ), f"Expected ONLY W1 bounded probes with skip_rest=True, got {t10_probes}"
         # Hedging disabled for all 8 wallets on crowded single IP!
         assert all(f is False for f in t0_hedging_flags)
         # Wave 2 (W6-W8) staggered slightly after Wave 1 (W1-W5)
@@ -4246,7 +4247,7 @@ def test_t25_real_gql_warmup_jwt_reuse_and_slot_pruning():
         res3 = await eng.execute_mint(coll, sched_stage, [w1], quantity_per_wallet=1)
         assert res3[0].status == "SUCCESS"
         single_probes = [p for p in probe_calls if p[1] is True]
-        assert len(single_probes) >= 2 and all(p == ("JW1", True, True) for p in single_probes), probe_calls[:5]
+        assert 2 <= len(single_probes) <= 40 and all(p == ("JW1", True, True) for p in single_probes), len(single_probes)
 
     asyncio.run(run_test())
 
@@ -4569,6 +4570,38 @@ def test_mixed_prefetch_and_uncached_falls_back_to_gate_without_blocking():
         assert res[3].status == "FAILED" and w4_polls["n"] == 1, f"Fatal MW4 should stop polling after 1 try, got {w4_polls['n']}"
         assert not any(lbl == "MW1" for lbl, _ in gate_calls), f"MW1 cached should not call T-0 gate/OS: {gate_calls}"
         assert any(lbl == "MW3" and hed is True for lbl, hed in gate_calls), f"Uncached MW3 should retain T-0 hedging: {gate_calls}"
+
+        # Verify zero multi-wallet spam while W1 polls NotStarted over ~250ms, then 1 fetch each on W1 unlock
+        NonceTracker.reset()
+        mock_chain.get_nonces_batch = AsyncMock(return_value={w.address: 1 for w in wallets})
+        w1_n = {"n": 0}
+        per_wallet_pre_t0: dict[str, int] = {}
+        w2_unlocked_after_w1 = {"ok": False}
+
+        async def gated_fanout_hot(c, w, qty, stg, **kwargs):
+            if kwargs.get("single_attempt"):
+                per_wallet_pre_t0[w.label] = per_wallet_pre_t0.get(w.label, 0) + 1
+                if w.label == "MW1":
+                    w1_n["n"] += 1
+                    if w1_n["n"] < 3:
+                        raise RuntimeError("Waiting for OpenSea stage activation...")
+                    w2_unlocked_after_w1["ok"] = True
+                    return MintAction(target="0x" + "8" * 40, value=0, calldata=b"\x11\x22")
+                assert w2_unlocked_after_w1["ok"], f"{w.label} fetched BEFORE MW1 unlocked!"
+                return MintAction(target="0x" + "8" * 40, value=0, calldata=b"\x22\x33")
+            return MintAction(target="0x" + "8" * 40, value=0, calldata=b"\x44\x55")
+
+        os_cl.get_mint_action_hot = gated_fanout_hot
+        start_ts_fo = time.time() + 0.65
+        stage_fo = DropStage(
+            uuid="s_fo", label="FanOut", stage_type="SIGNED_PRESALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=start_ts_fo, end_timestamp=start_ts_fo + 200,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+        res_fo = await eng.execute_mint(coll, stage_fo, wallets, quantity_per_wallet=1)
+        assert all(r.status == "SUCCESS" and r.os_cached is True for r in res_fo)
+        assert per_wallet_pre_t0["MW1"] == 3
+        assert all(per_wallet_pre_t0[f"MW{i}"] == 1 for i in (2, 3, 4)), per_wallet_pre_t0
 
     asyncio.run(run_test())
 

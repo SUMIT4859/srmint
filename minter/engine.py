@@ -765,13 +765,55 @@ class MintEngine:
                         if is_os_cl_step5
                         else {w.address: (i, len(t5_targets)) for i, w in enumerate(t5_targets)}
                     )
-                    stop_deadline = (target_start_ts - 0.22) if len(t5_targets) > 1 else target_broadcast_time
+                    probe_deadline = (target_start_ts - 0.25) if len(t5_targets) > 1 else target_broadcast_time
+                    fanout_deadline = max(probe_deadline, target_broadcast_time - 0.03)
+                    skip_kw = {"skip_rest": True} if is_os_cl_step5 else {}
 
-                    async def _poll_one_wallet(w: WalletAccount) -> None:
+                    def _record_pf_err(w: WalletAccount, pf_ex: Exception) -> tuple[bool, bool, bool]:
+                        stats_rec = pf_telemetry.setdefault(
+                            w.address,
+                            {"tries": 0, "c429": 0, "cto": 0, "cns": 0, "last_status": "", "ip_label": "Direct"},
+                        )
+                        stats_rec["tries"] += getattr(pf_ex, "attempts", 1)
+                        stats_rec["c429"] += getattr(pf_ex, "count_429", 0)
+                        stats_rec["cto"] += getattr(pf_ex, "count_timeouts", 0)
+                        stats_rec["cns"] += getattr(pf_ex, "count_not_started", 0)
+                        stats_rec["last_status"] = getattr(pf_ex, "last_status", "err")
+                        stats_rec["ip_label"] = getattr(pf_ex, "ip_label", stats_rec["ip_label"])
+                        ex_l = str(pf_ex).lower()
+                        st_code_l = str(stats_rec["last_status"]).lower()
+                        is_qty_decr = st_code_l == "quantityexceeded" and wallet_quantities.get(w.address, quantity_per_wallet) > 1
+                        is_stage_fatal = (
+                            "supply pool exhausted" in ex_l
+                            or "allocation limit reached" in ex_l
+                        ) and time.time() >= target_start_ts
+                        is_wallet_fatal = (
+                            "not on the allowlist" in ex_l
+                            or "not eligible" in ex_l
+                            or "cannot perform trading operations" in ex_l
+                            or "can not perform trading operations" in ex_l
+                            or "bad signature" in ex_l
+                            or "invalidsignature" in ex_l
+                            or is_stage_fatal
+                        )
+                        if is_wallet_fatal:
+                            pf_fatal.add(w.address)
+                            r_pf = next(res for res in results if res.wallet.address == w.address)
+                            r_pf.status = "FAILED"
+                            r_pf.error_message = str(pf_ex)
+                            r_pf.os_attempts = stats_rec["tries"]
+                            r_pf.os_429s = stats_rec["c429"]
+                            r_pf.os_timeouts = stats_rec["cto"]
+                            r_pf.os_not_started = stats_rec["cns"]
+                            r_pf.os_last_status = stats_rec["last_status"]
+                            r_pf.os_ip = stats_rec["ip_label"]
+                        return (is_qty_decr, is_wallet_fatal, is_stage_fatal)
+
+                    async def _fetch_remaining_once(w: WalletAccount) -> None:
                         s_idx, _ = slot_info_t5.get(w.address, (0, 1))
                         if s_idx > 0:
                             stagger = 0.025 * s_idx
-                            if time.time() + stagger >= stop_deadline:
+                            if time.time() + stagger >= fanout_deadline:
                                 return
                             await asyncio.sleep(stagger)
                         ip_sem = (
@@ -783,17 +825,14 @@ class MintEngine:
                             w.address,
                             {"tries": 0, "c429": 0, "cto": 0, "cns": 0, "last_status": "", "ip_label": "Direct"},
                         )
-                        skip_kw = {"skip_rest": True} if is_os_cl_step5 else {}
-                        while (
-                            not self._cancel_requested
-                            and not any(r.status.startswith("CANCELLED") for r in results)
-                            and w.address not in prefetched_cache
-                            and w.address not in pf_fatal
-                            and time.time() < stop_deadline
-                        ):
+                        for _ in range(2):  # 1 fetch (+1 only if quantity auto-decremented)
+                            if self._cancel_requested or any(r.status.startswith("CANCELLED") for r in results):
+                                return
+                            if time.time() >= fanout_deadline:
+                                return
                             w_qty = wallet_quantities.get(w.address, quantity_per_wallet)
 
-                            async def _do_poll() -> MintAction:
+                            async def _do_single() -> MintAction:
                                 return await self.opensea.get_mint_action_hot(
                                     collection,
                                     w,
@@ -808,11 +847,11 @@ class MintEngine:
                             try:
                                 if ip_sem is not None:
                                     async with ip_sem:
-                                        if time.time() >= stop_deadline:
-                                            break
-                                        act = await _do_poll()
+                                        if time.time() >= fanout_deadline:
+                                            return
+                                        act = await _do_single()
                                 else:
-                                    act = await _do_poll()
+                                    act = await _do_single()
                                 t_ok = time.time()
                                 stats_rec["last_status"] = "ok"
                                 stats_rec["ip_label"] = getattr(act, "ip_label", stats_rec["ip_label"])
@@ -823,46 +862,76 @@ class MintEngine:
                                         f"[T-5s] {w.label}: Prefetched calldata at "
                                         f"T-{r_pf.prefetched_at_offset_s:.2f}s (tries={r_pf.os_attempts})"
                                     )
-                                break
+                                return
                             except Exception as pf_ex:
-                                stats_rec["tries"] += getattr(pf_ex, "attempts", 1)
-                                stats_rec["c429"] += getattr(pf_ex, "count_429", 0)
-                                stats_rec["cto"] += getattr(pf_ex, "count_timeouts", 0)
-                                stats_rec["cns"] += getattr(pf_ex, "count_not_started", 0)
-                                stats_rec["last_status"] = getattr(pf_ex, "last_status", "err")
-                                stats_rec["ip_label"] = getattr(pf_ex, "ip_label", stats_rec["ip_label"])
-                                ex_l = str(pf_ex).lower()
-                                st_code_l = str(stats_rec["last_status"]).lower()
-                                if st_code_l == "quantityexceeded" and wallet_quantities.get(w.address, quantity_per_wallet) > 1:
+                                is_qty_decr, _, _ = _record_pf_err(w, pf_ex)
+                                if is_qty_decr:
                                     wallet_quantities[w.address] -= 1
                                     continue
-                                is_fatal_pf = (
-                                    "not on the allowlist" in ex_l
-                                    or "not eligible" in ex_l
-                                    or "cannot perform trading operations" in ex_l
-                                    or "can not perform trading operations" in ex_l
-                                    or "supply pool exhausted" in ex_l
-                                    or "allocation limit reached" in ex_l
-                                    or "bad signature" in ex_l
-                                    or "invalidsignature" in ex_l
-                                )
-                                if is_fatal_pf:
-                                    pf_fatal.add(w.address)
-                                    r_pf = next(res for res in results if res.wallet.address == w.address)
-                                    r_pf.status = "FAILED"
-                                    r_pf.error_message = str(pf_ex)
-                                    r_pf.os_attempts = stats_rec["tries"]
-                                    r_pf.os_429s = stats_rec["c429"]
-                                    r_pf.os_timeouts = stats_rec["cto"]
-                                    r_pf.os_not_started = stats_rec["cns"]
-                                    r_pf.os_last_status = stats_rec["last_status"]
-                                    r_pf.os_ip = stats_rec["ip_label"]
-                                    break
-                                if time.time() + 0.020 >= stop_deadline:
-                                    break
-                                await asyncio.sleep(0.020)
+                                return
 
-                    await asyncio.gather(*[_poll_one_wallet(w) for w in t5_targets])
+                    # Poll ONLY Wallet #1 every 100ms until signatures unlock, then fetch remaining wallets once
+                    probe_idx = 0
+                    while (
+                        probe_idx < len(t5_targets)
+                        and not self._cancel_requested
+                        and not any(r.status.startswith("CANCELLED") for r in results)
+                        and time.time() < probe_deadline
+                    ):
+                        probe_w = t5_targets[probe_idx]
+                        if probe_w.address in prefetched_cache or probe_w.address in pf_fatal:
+                            probe_idx += 1
+                            continue
+                        t_poll0 = time.time()
+                        stats_probe = pf_telemetry.setdefault(
+                            probe_w.address,
+                            {"tries": 0, "c429": 0, "cto": 0, "cns": 0, "last_status": "", "ip_label": "Direct"},
+                        )
+                        w_qty = wallet_quantities.get(probe_w.address, quantity_per_wallet)
+                        try:
+                            act = await self.opensea.get_mint_action_hot(
+                                collection,
+                                probe_w,
+                                w_qty,
+                                stage,
+                                max_attempts=1,
+                                retry_interval_ms=10,
+                                single_attempt=True,
+                                **skip_kw,
+                            )
+                            t_ok = time.time()
+                            stats_probe["last_status"] = "ok"
+                            stats_probe["ip_label"] = getattr(act, "ip_label", stats_probe["ip_label"])
+                            ok_guard = await _cache_and_presign_action(probe_w, act, t_ok)
+                            rem_wallets = t5_targets[probe_idx + 1 :]
+                            if ok_guard:
+                                r_pf = next(res for res in results if res.wallet.address == probe_w.address)
+                                print(
+                                    f"[T-5s] {probe_w.label}: Prefetched calldata at "
+                                    f"T-{r_pf.prefetched_at_offset_s:.2f}s (tries={r_pf.os_attempts})"
+                                )
+                                if rem_wallets:
+                                    print(
+                                        f"[T-5s] OpenSea signature unlocked — fetching remaining {len(rem_wallets)} wallet(s) once..."
+                                    )
+                                    await asyncio.gather(*[_fetch_remaining_once(rw) for rw in rem_wallets])
+                            break
+                        except Exception as pf_ex:
+                            is_qty_decr, is_wallet_fatal, is_stage_fatal = _record_pf_err(probe_w, pf_ex)
+                            if is_qty_decr:
+                                wallet_quantities[probe_w.address] -= 1
+                                continue
+                            if is_stage_fatal:
+                                break
+                            if is_wallet_fatal:
+                                probe_idx += 1
+                                continue
+                            elapsed_poll = time.time() - t_poll0
+                            wait_next = max(0.0, 0.100 - elapsed_poll)
+                            if time.time() + wait_next >= probe_deadline:
+                                break
+                            if wait_next > 0:
+                                await asyncio.sleep(wait_next)
 
                 if t5_prefetch_active:
                     await asyncio.gather(_run_t25_warmup_once(), _run_t5_continuous_prefetch())
