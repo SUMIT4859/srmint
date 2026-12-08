@@ -309,6 +309,8 @@ class OpenSeaClient:
         self._ip_slot_sems: dict[tuple[int, str | None], asyncio.Semaphore] = {}
         self._mint_429_tripped: bool = False
         self._mint_429_logged: bool = False
+        self._mint_exhausted_err: str | None = None
+        self._mint_exhausted_stage: str | None = None
         self._ip_429_cooloff: dict[str | None, float] = {}
         self._heartbeat_task: asyncio.Task | None = None
         self._heartbeat_tasks: dict[str, asyncio.Task] = {}  # slug -> heartbeat task
@@ -316,9 +318,11 @@ class OpenSeaClient:
         self._wallet_stage_elig_cache: dict[tuple[str, str], dict[str, WalletEligibility]] = {}
 
     def reset_mint_state(self) -> None:
-        """Reset per-mint 429 circuit breaker and per-IP cooldowns cleanly at mint start."""
+        """Reset per-mint 429 circuit breaker, exhaustion stop, and per-IP cooldowns cleanly at mint start."""
         self._mint_429_tripped = False
         self._mint_429_logged = False
+        self._mint_exhausted_err = None
+        self._mint_exhausted_stage = None
         self._ip_429_cooloff.clear()
 
     def trip_429_circuit_breaker(self) -> bool:
@@ -347,6 +351,8 @@ class OpenSeaClient:
         self._ip_429_cooloff.clear()
         self._mint_429_tripped = False
         self._mint_429_logged = False
+        self._mint_exhausted_err = None
+        self._mint_exhausted_stage = None
         self._slot_latency_ms.clear()
         self._slot_failed.clear()
         self._authenticated_wallets.clear()
@@ -495,14 +501,14 @@ class OpenSeaClient:
         self._authenticated_wallets.discard(addr)
         self._wallet_tokens.pop(addr, None)
 
-    def get_ip_slot_semaphore(self, wallet_address: str, limit: int = 2) -> asyncio.Semaphore:
-        """Per-IP concurrency limiter safely scoped to the active asyncio event loop."""
+    def get_ip_slot_semaphore(self, wallet_address: str, limit: int = 4) -> asyncio.Semaphore:
+        """Per-IP concurrency limiter safely scoped to active asyncio loop, slot, and limit."""
         slot = self.get_wallet_proxy(wallet_address)
         try:
             loop_id = id(asyncio.get_running_loop())
         except RuntimeError:
             loop_id = 0
-        key = (loop_id, slot)
+        key = (loop_id, slot, limit)
         sem = self._ip_slot_sems.get(key)
         if sem is None:
             sem = asyncio.Semaphore(limit)
@@ -1499,7 +1505,7 @@ class OpenSeaClient:
                     if is_not_started:
                         now_ts = time.time()
                         if stage.start_timestamp > 0 and now_ts < (stage.start_timestamp + 8.0):
-                            poll_delay = 0.050
+                            poll_delay = 0.015
                             _set_trace(200, first_err)
                             return ("retry", RuntimeError("Waiting for OpenSea stage activation..."), poll_delay)
                         _set_trace(200, first_err)
@@ -1549,6 +1555,7 @@ class OpenSeaClient:
         skip_rest: bool = False,
         max_budget_seconds: float | None = None,
         hedge_after_ms: int = 450,
+        request_timeout_s: float | None = None,
     ) -> MintAction:
         """Fetch private/allowlist mint calldata using Hybrid REST v2 + GraphQL race with proxy awareness."""
         zero_addr = "0x0000000000000000000000000000000000000000"
@@ -1680,7 +1687,11 @@ class OpenSeaClient:
                 and single_attempt
                 and (stage.start_timestamp - 5.5 <= now_t0 <= stage.start_timestamp + 1.5)
             )
-            gql_req_timeout = 1.0 if (_at_t0 or _in_prefetch) else None
+            gql_req_timeout = (
+                request_timeout_s
+                if request_timeout_s is not None
+                else (1.0 if (_at_t0 or _in_prefetch) else None)
+            )
             use_rest = (
                 ((not skip_rest and not _at_t0) or force_rest_race)
                 and bool(self.api_key)
@@ -1936,6 +1947,14 @@ class OpenSeaClient:
                 raise last_err
 
             if status == "fatal":
+                if (
+                    not single_attempt
+                    and stage.start_timestamp > 0
+                    and time.time() >= stage.start_timestamp
+                    and ("supply pool exhausted" in str(last_err).lower() or "allocation limit reached" in str(last_err).lower())
+                ):
+                    self._mint_exhausted_err = str(last_err)
+                    self._mint_exhausted_stage = stage.uuid
                 _attach_stats(last_err)
                 raise last_err
 
@@ -1953,6 +1972,9 @@ class OpenSeaClient:
                 if "supply pool exhausted" in err_str or "allocation limit reached" in err_str:
                     max_ex_attempts = 2 if (stage.start_timestamp > 0 and now_ts >= stage.start_timestamp) else 5
                     if not is_transition_window or len(attempt_log) >= max_ex_attempts:
+                        if not single_attempt and stage.start_timestamp > 0 and now_ts >= stage.start_timestamp:
+                            self._mint_exhausted_err = str(last_err)
+                            self._mint_exhausted_stage = stage.uuid
                         _attach_stats(last_err)
                         raise last_err
                 if not is_transition_window:
@@ -1962,6 +1984,16 @@ class OpenSeaClient:
 
             if attempts_dispatched >= attempts or len(attempt_log) >= attempts:
                 break
+            if (
+                not single_attempt
+                and self._mint_exhausted_err
+                and self._mint_exhausted_stage == stage.uuid
+                and stage.start_timestamp > 0
+                and time.time() >= stage.start_timestamp
+            ):
+                ex_shared = RuntimeError(self._mint_exhausted_err)
+                _attach_stats(ex_shared)
+                raise ex_shared
 
             is_429_err = "429" in str(last_err) or "rate limit" in str(last_err).lower()
             sleep_dur = 0.0
