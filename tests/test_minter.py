@@ -4955,8 +4955,77 @@ def test_gtd_mode_simple_fast_path_8_wallets():
         assert all(r.status == "SUCCESS" for r in res_sched), res_sched
         assert pre_t0_probe_calls["n"] <= 1, f"Expected <=1 T-10 probe and 0 T-5s prefetch in GTD, got {pre_t0_probe_calls['n']}"
         assert t0_scheduled_calls["n"] == 8, f"Expected exact 8 T-0 OS calls for 8 GTD wallets, got {t0_scheduled_calls['n']}"
-        assert hedge_calls["n"] == 0, f"GTD mode must never hedge, got {hedge_calls['n']}"
+        assert hedge_calls["n"] == 0, f"Fast GTD (<240ms) must not hedge, got {hedge_calls['n']}"
         assert all(not r.os_hedged and not r.os_cached and r.mint_mode == "gtd" for r in res_sched)
+
+        # Tail-outlier GTD protection: 7 fast (50ms) wallets do NOT hedge, while 1 stalled (600ms) wallet
+        # automatically triggers 1 cross-IP hedge at 240ms and succeeds fast without waiting 600ms!
+        NonceTracker.reset()
+        tail_primary_calls = {"n": 0}
+        tail_hedge_calls = {"n": 0}
+        slow_addr = wallets[3].address.lower()
+        tail_start = time.time() + 0.15
+        tail_stage = DropStage(
+            uuid="s_gtd_tail", label="GTD", stage_type="SIGNED_PRESALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=tail_start, end_timestamp=tail_start + 300,
+            max_per_wallet=2, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+
+        async def tail_primary_post(url, json=None, headers=None):
+            if time.time() < tail_start:
+                r = MagicMock()
+                r.status_code = 200
+                r.headers = {}
+                r.json = lambda: {"data": {"swap": {"actions": [], "errors": [{"__typename": "DropStageNotStartedError"}]}}}
+                return r
+            tail_primary_calls["n"] += 1
+            w_addr = ((json or {}).get("variables") or {}).get("address", "").lower()
+            await asyncio.sleep(0.60 if w_addr == slow_addr else 0.05)
+            r = MagicMock()
+            r.status_code = 200
+            r.headers = {}
+            r.json = lambda: {
+                "data": {"swap": {"actions": [{"transactionSubmissionData": {"to": "0x" + "8" * 40, "data": "0x4b61cd6f", "value": "0"}}], "errors": []}}
+            }
+            return r
+
+        async def tail_hedge_post(url, json=None, headers=None):
+            tail_hedge_calls["n"] += 1
+            await asyncio.sleep(0.02)
+            r = MagicMock()
+            r.status_code = 200
+            r.headers = {}
+            r.json = lambda: {
+                "data": {"swap": {"actions": [{"transactionSubmissionData": {"to": "0x" + "8" * 40, "data": "0x4b61cd6f", "value": "0"}}], "errors": []}}
+            }
+            return r
+
+        os_tail = OpenSeaClient(api_key="test_key", proxies=proxies)
+        os_tail.assign_wallet_proxies(wallets)
+        os_tail.authenticate_all_wallets = AsyncMock()
+        for w in wallets:
+            wc = AsyncMock()
+            wc.is_closed = False
+            wc.post = tail_primary_post
+            os_tail._wallet_clients[w.address.lower()] = wc
+        for slot in os_tail._active_ip_slots():
+            hc = AsyncMock()
+            hc.is_closed = False
+            hc.post = tail_hedge_post
+            os_tail._hedge_clients[slot] = hc
+
+        t_tail0 = time.time()
+        res_tail = await MintEngine(cfg, _make_mock_chain_for_wallets(wallets), os_tail).execute_mint(
+            coll, tail_stage, wallets, quantity_per_wallet=2
+        )
+        tail_elapsed = time.time() - t_tail0
+        assert all(r.status == "SUCCESS" for r in res_tail)
+        assert tail_hedge_calls["n"] == 1, f"Expected ONLY the 1 stalled (>240ms) wallet to hedge, got {tail_hedge_calls['n']}"
+        assert res_tail[3].os_hedged is True
+        assert all(not res_tail[i].os_hedged for i in range(8) if i != 3)
+        assert max(r.calldata_time_ms for r in res_tail) < 350 and tail_elapsed < 0.60, (
+            f"240ms tail hedge must rescue 600ms stalled wallet cleanly, peak={max(r.calldata_time_ms for r in res_tail)}ms elapsed={tail_elapsed:.2f}s"
+        )
 
     asyncio.run(run_test())
 

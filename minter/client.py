@@ -404,7 +404,7 @@ class OpenSeaClient:
             return list(usable), [], list(usable)
 
         fastest_ms = max(1.0, self._slot_latency_ms[measured_usable[0]])
-        fast_cutoff_ms = max(fastest_ms * 3.0, fastest_ms + 65.0)
+        fast_cutoff_ms = max(fastest_ms * 2.5, fastest_ms + 45.0)
         fast_slots = [
             s for s in usable
             if s in self._slot_latency_ms and self._slot_latency_ms[s] <= fast_cutoff_ms
@@ -518,16 +518,18 @@ class OpenSeaClient:
     def rebalance_slow_slots_for_t0(
         self,
         wallets: list[WalletAccount],
-        max_warm_ms: float = 150.0,
+        max_warm_ms: float = 95.0,
         max_per_ip: int = 4,
     ) -> list[str]:
-        """At T-2.5s, move wallets off >150ms proxy slots onto fastest healthy slots (up to 4/IP)."""
+        """At warmup, move wallets off slow proxy slots onto fastest healthy slots (up to 4/IP)."""
         active = [s for s in self._active_ip_slots() if s not in self._slot_failed]
         if len(active) <= 1:
             return []
+        measured = [self._slot_latency_ms[s] for s in active if s in self._slot_latency_ms]
+        cutoff_ms = max(max_warm_ms, min(measured) + 55.0) if measured else max_warm_ms
         slow_proxies = [
             s for s in active
-            if s is not None and s in self._slot_latency_ms and self._slot_latency_ms[s] > max_warm_ms
+            if s is not None and s in self._slot_latency_ms and self._slot_latency_ms[s] > cutoff_ms
         ]
         if not slow_proxies:
             return []
@@ -1554,7 +1556,7 @@ class OpenSeaClient:
         allow_hedging: bool | None = None,
         skip_rest: bool = False,
         max_budget_seconds: float | None = None,
-        hedge_after_ms: int = 450,
+        hedge_after_ms: int = 240,
         request_timeout_s: float | None = None,
     ) -> MintAction:
         """Fetch private/allowlist mint calldata using Hybrid REST v2 + GraphQL race with proxy awareness."""
@@ -1828,7 +1830,7 @@ class OpenSeaClient:
             if trigger_emergency_rest:
                 counters["emergency_rest_used"] = True
 
-            # Max 1 hedge per wallet after >=450ms onto a DIFFERENT healthy uncooled IP; disabled if 429 breaker tripped.
+            # Max 1 hedge per wallet after >=240ms onto a DIFFERENT healthy uncooled IP; disabled if 429 breaker tripped.
             can_hedge_now = (
                 enable_hedging
                 and (not wallet_hedged)

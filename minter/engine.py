@@ -747,9 +747,11 @@ class MintEngine:
                             return
 
                 async def _run_t25_warmup_once() -> None:
-                    rem_warm = (target_broadcast_time - time.time()) - 2.5
-                    if (target_broadcast_time - time.time()) <= 2.6:
+                    rem_to_bcast = target_broadcast_time - time.time()
+                    if rem_to_bcast <= 0.35:
                         return
+                    run_mint_probe = rem_to_bcast > 2.6
+                    rem_warm = rem_to_bcast - 2.5
                     if rem_warm > 0:
                         await asyncio.sleep(rem_warm)
                     if self._cancel_requested:
@@ -766,10 +768,10 @@ class MintEngine:
                             except Exception:
                                 pass
                             dropped_slow = self.opensea.rebalance_slow_slots_for_t0(
-                                wallets_needing_t0, max_warm_ms=150.0, max_per_ip=4
+                                wallets_needing_t0, max_warm_ms=95.0, max_per_ip=4
                             )
                             if dropped_slow:
-                                print(f"[T-2.5] Dropped slow IP slot(s) >150ms for T-0: {', '.join(dropped_slow)}")
+                                print(f"[T-2.5] Dropped slow IP slot(s) for T-0: {', '.join(dropped_slow)}")
                         w_clients = [await self.opensea.get_wallet_client(w.address) for w in wallets]
                         gen_hdrs = (
                             self.opensea._get_headers(slug=collection.slug, include_api_key=False)
@@ -807,9 +809,9 @@ class MintEngine:
                                 headers=w_hdrs,
                             ))
 
-                        # Pulse 1 real MintAction warmup on Wallet #1 at T-2.5s; if already unlocked, fan out once!
+                        # Pulse 1 real MintAction warmup on Wallet #1 at T-2.5s (>2.6s ahead); if already unlocked, fan out once!
                         probe_coro = None
-                        w0_warm = wallets_needing_t0[0] if (needs_os_at_t0 and wallets_needing_t0) else None
+                        w0_warm = wallets_needing_t0[0] if (run_mint_probe and needs_os_at_t0 and wallets_needing_t0) else None
                         if w0_warm is not None:
                             probe_coro = self.opensea.get_mint_action_hot(
                                 collection,
@@ -1122,24 +1124,23 @@ class MintEngine:
                 )
 
                 async def _fetch_action() -> MintAction:
+                    wallet_hedge = bool(has_multi_proxies_t0) and (
+                        not getattr(self.opensea, "_mint_429_tripped", False)
+                    )
                     if mint_mode == "gtd":
                         wallet_max_tries = 5
                         wallet_budget = 15.0
-                        wallet_hedge = False
                         req_timeout_s = 3.0
                     else:
                         wallet_max_tries = 4
                         wallet_budget = 2.0
-                        wallet_hedge = bool(has_multi_proxies_t0) and (
-                            not getattr(self.opensea, "_mint_429_tripped", False)
-                        )
                         req_timeout_s = 1.0
                     os_extra = (
                         {
                             "allow_hedging": wallet_hedge,
                             "skip_rest": (len(wallets_needing_t0) > 2),
                             "max_budget_seconds": wallet_budget,
-                            "hedge_after_ms": 450,
+                            "hedge_after_ms": 240,
                             "request_timeout_s": req_timeout_s,
                         }
                         if is_os_client_t0
