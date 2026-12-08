@@ -213,6 +213,7 @@ class MintAction:
     count_429: int = 0
     count_timeouts: int = 0
     count_not_started: int = 0
+    hedged: bool = False
     attempt_log: list[tuple[int, int, str, str, int]] = field(default_factory=list)
 
 
@@ -306,10 +307,31 @@ class OpenSeaClient:
         self._wallet_tokens: dict[str, str] = {}  # address -> access_token
         self._hedge_clients: dict[str | None, httpx.AsyncClient] = {}
         self._ip_slot_sems: dict[tuple[int, str | None], asyncio.Semaphore] = {}
+        self._mint_429_tripped: bool = False
+        self._mint_429_logged: bool = False
+        self._ip_429_cooloff: dict[str | None, float] = {}
         self._heartbeat_task: asyncio.Task | None = None
         self._heartbeat_tasks: dict[str, asyncio.Task] = {}  # slug -> heartbeat task
         self._authenticated_wallets: set[str] = set()  # address -> authenticated
         self._wallet_stage_elig_cache: dict[tuple[str, str], dict[str, WalletEligibility]] = {}
+
+    def reset_mint_state(self) -> None:
+        """Reset per-mint 429 circuit breaker and per-IP cooldowns cleanly at mint start."""
+        self._mint_429_tripped = False
+        self._mint_429_logged = False
+        self._ip_429_cooloff.clear()
+
+    def trip_429_circuit_breaker(self) -> bool:
+        """Activate global per-mint 429 circuit breaker once and log on first trigger."""
+        first = not self._mint_429_tripped
+        self._mint_429_tripped = True
+        if not self._mint_429_logged:
+            self._mint_429_logged = True
+            print("[T-0] 429 circuit breaker ON, hedging disabled")
+        return first
+
+    def _slot_is_cooled(self, slot: str | None) -> bool:
+        return time.time() < self._ip_429_cooloff.get(slot, 0.0)
 
     def _active_ip_slots(self) -> list[str | None]:
         now = time.time()
@@ -322,6 +344,9 @@ class OpenSeaClient:
         self._ip_slots = [None] + list(self.proxies)
         self._wallet_proxy_map.clear()
         self._proxy_cooloff.clear()
+        self._ip_429_cooloff.clear()
+        self._mint_429_tripped = False
+        self._mint_429_logged = False
         self._slot_latency_ms.clear()
         self._slot_failed.clear()
         self._authenticated_wallets.clear()
@@ -541,9 +566,13 @@ class OpenSeaClient:
     async def get_alternate_wallet_client(
         self, wallet_address: str
     ) -> tuple[httpx.AsyncClient | None, str | None]:
-        """Return a warm HTTP/2 client on a DIFFERENT healthy IP slot for cross-IP hedging."""
+        """Return a warm HTTP/2 client on a DIFFERENT healthy uncooled IP slot."""
+        now = time.time()
         primary_slot = self.get_wallet_proxy(wallet_address)
-        other_slots = [s for s in self._active_ip_slots() if s != primary_slot and s not in self._slot_failed]
+        other_slots = [
+            s for s in self._active_ip_slots()
+            if s != primary_slot and s not in self._slot_failed and now >= self._ip_429_cooloff.get(s, 0.0)
+        ]
         if not other_slots:
             return None, primary_slot
         measured = [s for s in other_slots if s in self._slot_latency_ms]
@@ -569,6 +598,18 @@ class OpenSeaClient:
             hcl = httpx.AsyncClient(**kwargs)
             self._hedge_clients[alt_slot] = hcl
         return hcl, alt_slot
+
+    async def get_ready_wallet_client(
+        self, wallet_address: str, prefer_uncooled: bool = True
+    ) -> tuple[httpx.AsyncClient, str | None]:
+        """Return the wallet client or shift onto a free uncooled healthy IP if its primary IP is in 429 cooloff."""
+        primary_slot = self.get_wallet_proxy(wallet_address)
+        if prefer_uncooled and self._slot_is_cooled(primary_slot):
+            alt_cl, alt_slot = await self.get_alternate_wallet_client(wallet_address)
+            if alt_cl is not None and alt_slot != primary_slot:
+                return alt_cl, alt_slot
+        cl = await self.get_wallet_client(wallet_address)
+        return cl, self._wallet_proxy_map.get(wallet_address.lower(), primary_slot)
 
     async def warmup_hedge_clients(self, slug: str) -> None:
         """Warm TLS/HTTP2 sockets for alternate hedging slots at T-2.5s."""
@@ -1346,6 +1387,8 @@ class OpenSeaClient:
         has_proxy: bool = False,
         req_timeout: float | None = None,
         trace: dict[str, Any] | None = None,
+        attempt_429_idx: int = 0,
+        attempt_err_idx: int = 0,
     ) -> tuple[str, Any, float]:
         """Execute one attempt against OpenSea GraphQL (os2-web) MintActionTimelineQuery."""
         t_q0 = time.time()
@@ -1355,6 +1398,22 @@ class OpenSeaClient:
                 trace["http_status"] = http_code
                 trace["code"] = err_code
                 trace["ms"] = int((time.time() - t_q0) * 1000)
+
+        def _compute_429_delay(resp_obj: httpx.Response | Any) -> float:
+            hdrs = getattr(resp_obj, "headers", None)
+            if isinstance(hdrs, (dict, httpx.Headers)):
+                ra = hdrs.get("retry-after")
+                if ra is not None:
+                    try:
+                        return max(0.40, min(8.0, float(ra)))
+                    except (TypeError, ValueError):
+                        pass
+            base_d = 0.40 if attempt_429_idx == 0 else 0.80
+            return base_d + random.uniform(0.0, 0.10)
+
+        def _compute_err_delay() -> float:
+            base_e = 0.20 if attempt_err_idx == 0 else 0.40
+            return base_e + random.uniform(0.0, 0.05)
 
         try:
             post_coro = client.post(
@@ -1371,37 +1430,21 @@ class OpenSeaClient:
             else:
                 resp = await post_coro
 
-            in_t0_fast = bool(stage.start_timestamp) and (
-                stage.start_timestamp - 1.0 <= time.time() <= stage.start_timestamp + 2.0
-            )
-
             if resp.status_code == 403 and has_proxy:
                 _set_trace(403, "Proxy403")
                 return ("proxy_fallback", RuntimeError("OpenSea HTTP 403 on proxy; switching to direct fallback"), 0.001)
 
             if resp.status_code in (401, 403):
                 _set_trace(resp.status_code, f"HTTP {resp.status_code}")
-                return ("auth_retry", RuntimeError(f"OpenSea HTTP {resp.status_code}"), 0.015)
+                return ("auth_retry", RuntimeError(f"OpenSea HTTP {resp.status_code}"), 0.02)
 
             if resp.status_code == 429:
-                retry_after_hdr = resp.headers.get("retry-after")
-                if retry_after_hdr:
-                    try:
-                        delay = min(0.30, max(0.06, float(retry_after_hdr) * 0.25))
-                    except ValueError:
-                        delay = 0.075 + random.uniform(0.01, 0.02)
-                else:
-                    delay = min(0.45, 0.045 * (1.35 ** attempt) + random.uniform(0.01, 0.02))
-                if in_t0_fast:
-                    delay = min(0.10, max(0.02, delay))
+                delay = _compute_429_delay(resp)
                 _set_trace(429, "HTTP 429")
                 return ("retry", RuntimeError(f"OpenSea: Rate Limited (HTTP 429), backing off {delay:.2f}s"), delay)
 
             if resp.status_code != 200:
-                if in_t0_fast:
-                    delay = min(0.10, 0.025 * (1.3 ** min(attempt, 3)) + random.uniform(0.005, 0.015))
-                else:
-                    delay = min(0.60, 0.05 * (1.3 ** attempt) + random.uniform(0.01, 0.02))
+                delay = _compute_err_delay()
                 _set_trace(resp.status_code, f"HTTP {resp.status_code}")
                 return ("retry", RuntimeError(f"OpenSea HTTP {resp.status_code}"), delay)
 
@@ -1413,17 +1456,7 @@ class OpenSeaClient:
                 err_text = ", ".join(err_msgs)
 
                 if "too many requests" in err_text.lower() or "rate limit" in err_text.lower() or "throttled" in err_text.lower():
-                    retry_after_hdr = resp.headers.get("retry-after")
-                    if retry_after_hdr:
-                        try:
-                            ra_val = float(retry_after_hdr)
-                            delay = min(0.30, max(0.05, ra_val * 0.20))
-                        except ValueError:
-                            delay = min(0.45, 0.05 * (1.35 ** attempt) + random.uniform(0.01, 0.02))
-                    else:
-                        delay = min(0.45, 0.05 * (1.35 ** attempt) + random.uniform(0.01, 0.02))
-                    if in_t0_fast:
-                        delay = min(0.10, max(0.02, delay))
+                    delay = _compute_429_delay(resp)
                     _set_trace(200, "RateLimited")
                     return ("retry", RuntimeError(f"OpenSea: Rate Limited ({err_text}), backing off {delay:.2f}s"), delay)
 
@@ -1466,10 +1499,7 @@ class OpenSeaClient:
                     if is_not_started:
                         now_ts = time.time()
                         if stage.start_timestamp > 0 and now_ts < (stage.start_timestamp + 8.0):
-                            if now_ts >= stage.start_timestamp:
-                                poll_delay = 0.012
-                            else:
-                                poll_delay = min(0.010, max(0.001, stage.start_timestamp - now_ts))
+                            poll_delay = 0.050
                             _set_trace(200, first_err)
                             return ("retry", RuntimeError("Waiting for OpenSea stage activation..."), poll_delay)
                         _set_trace(200, first_err)
@@ -1496,7 +1526,7 @@ class OpenSeaClient:
             return ("fallback_retry", last_err or RuntimeError("Empty OpenSea GraphQL response"), 0.0)
         except (asyncio.TimeoutError, httpx.TimeoutException) as to_err:
             _set_trace(0, "Timeout")
-            return ("timeout_retry", RuntimeError(f"OpenSea timeout ({type(to_err).__name__})"), 0.01)
+            return ("timeout_retry", RuntimeError(f"OpenSea timeout ({type(to_err).__name__})"), _compute_err_delay())
         except (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout) as px_err:
             _set_trace(0, type(px_err).__name__)
             if has_proxy:
@@ -1517,6 +1547,8 @@ class OpenSeaClient:
         single_attempt: bool = False,
         allow_hedging: bool | None = None,
         skip_rest: bool = False,
+        max_budget_seconds: float | None = None,
+        hedge_after_ms: int = 450,
     ) -> MintAction:
         """Fetch private/allowlist mint calldata using Hybrid REST v2 + GraphQL race with proxy awareness."""
         zero_addr = "0x0000000000000000000000000000000000000000"
@@ -1553,20 +1585,23 @@ class OpenSeaClient:
         counters: dict[str, Any] = {
             "429": 0,
             "timeouts": 0,
+            "errs": 0,
             "not_started": 0,
             "consecutive_429": 0,
             "emergency_rest_used": False,
+            "hedged": False,
             "last_status": "pending",
             "last_ip": _format_slot_label(self._wallet_proxy_map.get(wallet.address.lower())),
         }
 
         def _attach_stats(target_obj: Any) -> Any:
-            target_obj.attempts = len(attempt_log) or 1
+            target_obj.attempts = max(len(attempt_log), attempts_dispatched) or 1
             target_obj.last_status = counters["last_status"]
             target_obj.ip_label = counters["last_ip"]
             target_obj.count_429 = counters["429"]
             target_obj.count_timeouts = counters["timeouts"]
             target_obj.count_not_started = counters["not_started"]
+            target_obj.hedged = counters["hedged"]
             target_obj.attempt_log = list(attempt_log)
             return target_obj
 
@@ -1588,9 +1623,16 @@ class OpenSeaClient:
             if http_code == 429 or err_code == "RateLimited":
                 counters["429"] += 1
                 counters["consecutive_429"] += 1
+                self._ip_429_cooloff[used_slot] = max(
+                    self._ip_429_cooloff.get(used_slot, 0.0), time.time() + 0.800
+                )
+                self.trip_429_circuit_breaker()
             else:
                 if status_tag == "timeout_retry" or err_code == "Timeout":
                     counters["timeouts"] += 1
+                    counters["errs"] += 1
+                elif status_tag == "retry" and http_code >= 500:
+                    counters["errs"] += 1
                 if err_code in (
                     "MinterNotEligibleForActiveDropStageError",
                     "DropStageNotStartedError",
@@ -1612,12 +1654,15 @@ class OpenSeaClient:
             if use_alt_ip:
                 cur_client, used_slot = await self.get_alternate_wallet_client(wallet.address)
                 if cur_client is None:
-                    cur_client = await self.get_wallet_client(wallet.address)
-                    used_slot = self._wallet_proxy_map.get(wallet.address.lower())
+                    cur_client, used_slot = await self.get_ready_wallet_client(wallet.address, prefer_uncooled=True)
                     use_alt_ip = False
             else:
-                cur_client = await self.get_wallet_client(wallet.address)
-                used_slot = self._wallet_proxy_map.get(wallet.address.lower())
+                cur_client, used_slot = await self.get_ready_wallet_client(wallet.address, prefer_uncooled=True)
+
+            # Enforce per-IP 800ms cooldown if this slot recently returned 429 and no free healthy IP exists
+            cool_rem = self._ip_429_cooloff.get(used_slot, 0.0) - time.time()
+            if cool_rem > 0:
+                await asyncio.sleep(cool_rem)
 
             has_proxy = used_slot is not None
             ip_lbl = _format_slot_label(used_slot)
@@ -1642,6 +1687,8 @@ class OpenSeaClient:
                 and (force_rest_race or now_t0 >= self._rest_rate_limited_until)
             )
             trace: dict[str, Any] = {}
+            c429_idx = counters["429"]
+            cerr_idx = counters["errs"]
 
             if use_rest:
                 gql_task = asyncio.create_task(
@@ -1654,6 +1701,8 @@ class OpenSeaClient:
                         has_proxy=has_proxy,
                         req_timeout=gql_req_timeout,
                         trace=trace,
+                        attempt_429_idx=c429_idx,
+                        attempt_err_idx=cerr_idx,
                     )
                 )
                 rest_task = asyncio.create_task(
@@ -1732,6 +1781,8 @@ class OpenSeaClient:
                     has_proxy=has_proxy,
                     req_timeout=gql_req_timeout,
                     trace=trace,
+                    attempt_429_idx=c429_idx,
+                    attempt_err_idx=cerr_idx,
                 )
                 trace["_delay"] = delay_g
                 return _record_trace(att, status_g, payload_g, trace, ip_lbl, used_slot, use_alt_ip)
@@ -1739,16 +1790,17 @@ class OpenSeaClient:
         active_slots = self._active_ip_slots()
         has_multi_ip = len(active_slots) >= 2
         if allow_hedging is None:
-            enable_hedging = (not single_attempt) and (
-                has_multi_ip or self.get_ip_group_size(wallet.address) == 1
-            )
+            enable_hedging = (not single_attempt) and has_multi_ip and (not self._mint_429_tripped)
         else:
-            enable_hedging = bool(allow_hedging) and (not single_attempt)
-        hedge_wait_s = 0.075 if has_multi_ip else 0.005
+            enable_hedging = bool(allow_hedging) and (not single_attempt) and has_multi_ip and (not self._mint_429_tripped)
+        hedge_wait_s = max(0.05, float(hedge_after_ms) / 1000.0)
+        effective_budget = max_budget_seconds if max_budget_seconds is not None else (2.0 if entered_at_t0 else None)
 
+        wallet_hedged = False
+        attempts_dispatched = 0
         attempt = 1
-        while attempt <= attempts:
-            if entered_at_t0 and attempt > 1 and (time.time() - t_hot_start) >= 2.0:
+        while attempts_dispatched < attempts and len(attempt_log) < attempts:
+            if effective_budget is not None and attempts_dispatched > 0 and (time.time() - t_hot_start) >= effective_budget:
                 break
 
             current_q = int(variables["toAssets"][0]["quantity"])
@@ -1765,21 +1817,21 @@ class OpenSeaClient:
             if trigger_emergency_rest:
                 counters["emergency_rest_used"] = True
 
-            # Multi-IP slots: hedge across a DIFFERENT IP after 75ms on T-0 attempts.
-            # Solo 1-IP slots keep legacy 5ms hedge only on attempt 1 so solo unit tests match.
-            is_at_t0_window = (
+            # Max 1 hedge per wallet after >=450ms onto a DIFFERENT healthy uncooled IP; disabled if 429 breaker tripped.
+            can_hedge_now = (
                 enable_hedging
-                and attempt < attempts
-                and attempts >= 2
+                and (not wallet_hedged)
+                and (not self._mint_429_tripped)
+                and (attempts_dispatched + 2 <= attempts)
                 and stage.start_timestamp > 0
                 and now_ts < (stage.start_timestamp + 1.5)
-                and (has_multi_ip or attempt == 1)
             )
 
             used_alt_res = False
             res_slot_used: str | None = self._wallet_proxy_map.get(wallet.address.lower())
 
-            if is_at_t0_window:
+            if can_hedge_now:
+                attempts_dispatched += 1
                 task1 = asyncio.create_task(
                     _query_once(attempt, use_alt_ip=False, force_rest_race=trigger_emergency_rest)
                 )
@@ -1788,44 +1840,59 @@ class OpenSeaClient:
                     status, payload, delay, used_alt_res, res_slot_used = task1.result()
                     attempt += 1
                 else:
-                    task2 = asyncio.create_task(
-                        _query_once(attempt + 1, use_alt_ip=has_multi_ip, force_rest_race=False)
-                    )
-                    d2, p2 = await asyncio.wait({task1, task2}, return_when=asyncio.FIRST_COMPLETED)
-                    first_res = None
-                    for t in d2:
-                        res = t.result()
-                        if res[0] == "ok":
-                            for pt in p2:
-                                pt.cancel()
-                            if p2:
-                                await asyncio.gather(*p2, return_exceptions=True)
-                            return res[1]
-                        first_res = res
-                    # Briefly wait (max 50ms) for pending task in case it succeeds with "ok", else cancel cleanly
-                    if p2:
-                        d3, p3 = await asyncio.wait(p2, timeout=0.050)
-                        for t in d3:
-                            r_item = t.result()
-                            if isinstance(r_item, tuple) and r_item[0] == "ok":
-                                for pt in p3:
+                    # Check dynamically after hedge_wait_s: if 429 circuit breaker tripped meanwhile, DO NOT hedge!
+                    other_free = [
+                        s for s in self._active_ip_slots()
+                        if s != res_slot_used and s not in self._slot_failed and not self._slot_is_cooled(s)
+                    ]
+                    if self._mint_429_tripped or not other_free or (attempts_dispatched + 1 > attempts):
+                        status, payload, delay, used_alt_res, res_slot_used = await task1
+                        attempt += 1
+                    else:
+                        wallet_hedged = True
+                        counters["hedged"] = True
+                        attempts_dispatched += 1
+                        task2 = asyncio.create_task(
+                            _query_once(attempt + 1, use_alt_ip=True, force_rest_race=False)
+                        )
+                        d2, p2 = await asyncio.wait({task1, task2}, return_when=asyncio.FIRST_COMPLETED)
+                        first_res = None
+                        for t in d2:
+                            res = t.result()
+                            if res[0] == "ok":
+                                for pt in p2:
                                     pt.cancel()
-                                return r_item[1]
-                            if isinstance(r_item, tuple) and first_res is None:
-                                first_res = r_item
-                        for pt in p3:
-                            pt.cancel()
-                        if p3:
-                            await asyncio.gather(*p3, return_exceptions=True)
-                    status, payload, delay, used_alt_res, res_slot_used = first_res or (
-                        "fallback_retry",
-                        RuntimeError("OpenSea unavailable"),
-                        0.0,
-                        False,
-                        res_slot_used,
-                    )
-                    attempt += 2
+                                if p2:
+                                    await asyncio.gather(*p2, return_exceptions=True)
+                                _attach_stats(res[1])
+                                return res[1]
+                            first_res = res
+                        # Wait briefly (max 50ms) for the second task if it succeeds with "ok"
+                        if p2:
+                            d3, p3 = await asyncio.wait(p2, timeout=0.050)
+                            for t in d3:
+                                r_item = t.result()
+                                if isinstance(r_item, tuple) and r_item[0] == "ok":
+                                    for pt in p3:
+                                        pt.cancel()
+                                    _attach_stats(r_item[1])
+                                    return r_item[1]
+                                if isinstance(r_item, tuple) and first_res is None:
+                                    first_res = r_item
+                            for pt in p3:
+                                pt.cancel()
+                            if p3:
+                                await asyncio.gather(*p3, return_exceptions=True)
+                        status, payload, delay, used_alt_res, res_slot_used = first_res or (
+                            "fallback_retry",
+                            RuntimeError("OpenSea unavailable"),
+                            0.0,
+                            False,
+                            res_slot_used,
+                        )
+                        attempt += 2
             else:
+                attempts_dispatched += 1
                 status, payload, delay, used_alt_res, res_slot_used = await _query_once(
                     attempt, use_alt_ip=False, force_rest_race=trigger_emergency_rest
                 )
@@ -1850,7 +1917,7 @@ class OpenSeaClient:
 
             if status == "auth_retry":
                 self.invalidate_wallet_auth(wallet.address)
-                if not stage.is_public and attempt <= attempts:
+                if not stage.is_public and len(attempt_log) < attempts:
                     try:
                         await self.authenticate_wallet(wallet, collection.chain_id, collection.slug)
                     except Exception:
@@ -1893,28 +1960,31 @@ class OpenSeaClient:
                         _attach_stats(last_err)
                         raise last_err
 
-            if attempt > attempts:
+            if attempts_dispatched >= attempts or len(attempt_log) >= attempts:
                 break
 
-            if entered_at_t0:
-                rem_budget = 2.0 - (time.time() - t_hot_start)
-                if rem_budget <= 0:
-                    break
-
+            is_429_err = "429" in str(last_err) or "rate limit" in str(last_err).lower()
             sleep_dur = 0.0
             if status in ("retry", "timeout_retry", "auth_retry") and delay > 0:
                 sleep_dur = delay
             elif retry_interval_ms > 0:
                 sleep_dur = retry_interval_ms / 1000.0
 
-            if sleep_dur > 0:
-                if entered_at_t0:
-                    sleep_dur = min(sleep_dur, max(0.0, 2.0 - (time.time() - t_hot_start)))
+            if effective_budget is not None:
+                rem_budget = effective_budget - (time.time() - t_hot_start)
+                if rem_budget <= 0:
+                    break
+                if is_429_err and sleep_dur > rem_budget:
+                    # Never retry a 429 faster than >=400ms backoff if budget would be exceeded
+                    break
                 if sleep_dur > 0:
-                    await asyncio.sleep(sleep_dur)
+                    sleep_dur = min(sleep_dur, max(0.0, rem_budget))
 
-        if entered_at_t0 and (time.time() - t_hot_start) >= 2.0:
-            err = RuntimeError(f"OpenSea mint calldata unavailable (2.0s budget): {last_err}")
+            if sleep_dur > 0:
+                await asyncio.sleep(sleep_dur)
+
+        if effective_budget is not None and (time.time() - t_hot_start) >= effective_budget:
+            err = RuntimeError(f"OpenSea mint calldata unavailable ({effective_budget:.1f}s budget): {last_err}")
         else:
             err = RuntimeError(f"OpenSea mint calldata unavailable: {last_err}")
         _attach_stats(err)

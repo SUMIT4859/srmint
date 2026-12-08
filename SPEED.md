@@ -92,3 +92,37 @@ Live evidence from **THE PANDONS** (Robinhood 4663, 12 wallets, AWS `us-east-1`)
 
 ### Plain Limit of Prefetching
 - **If OpenSea refuses to issue signed calldata until after `start_timestamp`** (returning `DropStageNotStarted` until T-0 on a strict stage), T-5s prefetching cannot obtain signatures early (`Prefetched: 0/N wallets`), and inclusion latency is still governed by OpenSea's first T-0 response plus the existing `2.0s` T-0 budget and cross-IP hedging.
+
+---
+
+## KITTY CATS Post-Mortem & GTD Simple Mode + Controlled FCFS (`S1`–`S7`)
+
+Live evidence from **Kitty Cats** (2026-12-08 01:45 IST, Robinhood 4663, 8 wallets, GTD stage, 6 IPs):
+- `Dispatched 8 transaction(s) in 1958 ms` (`Peak OS: 1870ms (avg 450ms) | Peak RPC: 242ms (avg 169ms)`)
+- `Total Time Taken: 3.58s` (`OpenSea: 1870ms (avg: 450ms) | RPC: 242ms (avg: 169ms) | On-chain: 0.08s (avg: 0.04s)`)
+- `Prefetched: 0/8 wallets`
+- `OS attempts: 112, 429s: 98, timeouts: 0, NotStarted: 6`
+- Result: `8/8 SUCCESS` (Qty 2 each — succeeded only because GTD is guaranteed allocation; `112` calls = `98 (429) + 6 (NotStarted) + 8 (success)`).
+
+### Root Cause of the 429 Storm
+1. **75ms hedging always fired:** Normal OpenSea `MintActionTimelineQuery` takes `~450ms`, so `75ms` hedging fired a duplicate request on **every wallet** by design, doubling request volume.
+2. **100ms 429 backoff fed the storm:** Retrying an HTTP `429` endpoint every `<=100ms` kept OpenSea rate-limited, producing `98` `429` responses.
+3. **Unnecessary pre-T-0 polling:** Stage-gate polling + T-5s prefetch polling stacked extra requests on the same IPs/accounts (`Prefetched: 0/8` gained nothing while burning OpenSea rate quota).
+4. **No tight cap or circuit breaker:** Without a global 429 circuit breaker or tight attempt cap per wallet, wallets kept hedging and hammering OpenSea after the first `429`s.
+5. **GTD never needed FCFS aggressiveness:** Guaranteed allocation (`150–200ms` baseline on this setup) gains nothing from arriving `200ms` earlier and only suffers from `429` storms (worst-case jumped to `1870ms`).
+
+### Two Modes Implemented (`S1`–`S7`)
+
+| Area | Change Applied |
+|---|---|
+| **S1 Mode selection** | Added `mint_mode` config (`"auto"` default, `"gtd"`, `"fcfs"`, plus `MINT_MODE` env override). `"auto"` matches `"gtd"` / `"guaranteed"` in `stage.label` (case-insensitive) -> **GTD mode**; everything else -> **FCFS mode**. |
+| **S2 GTD mode** | No stage gate, no hedging, no T-5s prefetch polling (keeps single T-10 probe + single T-2.5s `MintAction` warmup). At T-0: **1** OpenSea query/wallet in parallel, per-IP concurrency **1**, `30ms` stagger/wallet on shared IP, max **3** total attempts, **`15s`** budget so slow success beats fast failure. |
+| **S3 FCFS mode** | Hedging trigger raised from `75ms` -> **`450ms`** (max **1** hedge on a different healthy uncooled IP; disabled once `429` breaker trips). Max **4** attempts/wallet (counting hedge), **`2.0s`** T-0 budget. Stage gate: `>=250ms` interval, `800ms` timeout, releases all immediately on `429`. Prefetch: Wallet #1 only, `>=500ms` interval, max `6` polls, stops permanently on first `429` & logs `Prefetched: 0/N (reason: ...)`. |
+| **S4 429 Backoff & IP cooldown** | On HTTP `429` / rate limit: honours `Retry-After` if present, else **`400ms` -> `800ms` + up to `100ms` jitter** (never `<400ms`). Cools that IP for **`800ms`** (`_ip_429_cooloff`) and moves next attempt to a healthy free IP if available. `5xx`/timeout retries use `200ms -> 400ms + jitter`; FCFS `NotStarted` uses `50ms` (counted in cap). |
+| **S5 Global 429 breaker** | First `429` in a mint logs `[T-0] 429 circuit breaker ON, hedging disabled` and turns hedging + prefetch/gate polling OFF for remaining wallets (resets at next mint start). |
+| **S6 Per-IP concurrency** | Max **1** concurrent `MintAction` request per IP (`Semaphore(1)`) at T-0 in both modes. |
+| **S7 Telemetry** | Logs `[T-0] {label}: mode={gtd|fcfs}, cached={yes/no}, OS={ms}ms (tries={n}, hedged={yes/no}, last={status}, ip={ip}) | RPC={ms}ms` and appends `Mode: {gtd|fcfs} ({reason})` in Telegram summary. |
+
+### Honest Limits
+- **Server-side OpenSea latency:** If OpenSea's own backend takes `~700ms` to compute a `MintAction` swap/signature response, **no client-side change makes it `<200ms`**.
+- **Pre-T-0 signature prefetch still unproven:** `Prefetched: 0/8` on Kitty Cats confirms that OpenSea does not reliably return signed calldata ahead of `start_timestamp` on all stages — early prefetch availability on strict drops remains unproven.

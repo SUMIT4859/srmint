@@ -58,8 +58,22 @@ class WalletMintResult:
     os_429s: int = 0
     os_timeouts: int = 0
     os_not_started: int = 0
+    os_hedged: bool = False
     os_cached: bool = False
     prefetched_at_offset_s: float | None = None
+    mint_mode: str = ""
+    mint_mode_reason: str = ""
+
+
+def resolve_mint_mode(config: AppConfig, stage_label: str) -> tuple[str, str]:
+    """Select GTD vs FCFS OpenSea strategy from config override or stage label."""
+    override = (getattr(config, "mint_mode", "auto") or "auto").strip().lower()
+    if override in ("gtd", "fcfs"):
+        return override, "config override"
+    lbl = (stage_label or "").lower()
+    if "gtd" in lbl or "guaranteed" in lbl:
+        return "gtd", "auto: label matched GTD"
+    return "fcfs", "auto: default FCFS"
 
 
 class NonceTracker:
@@ -179,6 +193,13 @@ class MintEngine:
             WalletMintResult(wallet=w, quantity=wallet_quantities.get(w.address, quantity_per_wallet))
             for w in wallets
         ]
+        mint_mode, mint_mode_reason = resolve_mint_mode(self.config, stage.label)
+        for res in results:
+            res.mint_mode = mint_mode
+            res.mint_mode_reason = mint_mode_reason
+        if isinstance(self.opensea, OpenSeaClient):
+            self.opensea.reset_mint_state()
+        print(f"[Mint] Mode selected: {mint_mode} ({mint_mode_reason}) for stage '{stage.label}'")
 
         async def notify(msg: str) -> None:
             if on_progress:
@@ -556,10 +577,28 @@ class MintEngine:
                 async def prefetch_check(w: WalletAccount):
                     w_qty = wallet_quantities.get(w.address, quantity_per_wallet)
                     s_idx, s_total = slot_info_pf.get(w.address, (0, 1))
-                    if s_total > 4 and s_idx >= 5:
+                    if mint_mode == "gtd" and s_total > 1 and s_idx >= 1:
+                        await asyncio.sleep(0.030 * min(s_idx, 4))
+                    elif s_total > 4 and s_idx >= 5:
                         await asyncio.sleep(0.06 * (s_idx // 5))
+                    pf_ip_sem = (
+                        self.opensea.get_ip_slot_semaphore(w.address, limit=1)
+                        if isinstance(self.opensea, OpenSeaClient)
+                        else None
+                    )
                     async with prefetch_sem:
                         extra_kw = {"skip_rest": True} if isinstance(self.opensea, OpenSeaClient) else {}
+                        if pf_ip_sem is not None:
+                            async with pf_ip_sem:
+                                return await self.opensea.get_mint_action_hot(
+                                    collection,
+                                    w,
+                                    w_qty,
+                                    stage,
+                                    max_attempts=1,
+                                    single_attempt=True,
+                                    **extra_kw,
+                                )
                         return await self.opensea.get_mint_action_hot(
                             collection,
                             w,
@@ -725,8 +764,8 @@ class MintEngine:
                             warm_coros.append(self.opensea.warmup_rest())
                         if is_os_cl_step5 and len(self.opensea._active_ip_slots()) > 1:
                             warm_coros.append(self.opensea.warmup_hedge_clients(collection.slug))
-                        # If T-5s prefetcher isn't actively polling OpenSea (or already empty), run a single KeepAlive/Warm probe
-                        if needs_os_at_t0 and len(wallets_needing_t0) == 1 and not t5_prefetch_active:
+                        # In GTD mode (no T-5s loop) or solo countdowns without T-5s prefetch, pulse 1 real MintAction warmup at T-2.5s
+                        if needs_os_at_t0 and wallets_needing_t0 and not t5_prefetch_active:
                             w0_warm = wallets_needing_t0[0]
                             warm_coros.append(
                                 self.opensea.get_mint_action_hot(
@@ -754,7 +793,14 @@ class MintEngine:
                     except Exception:
                         pass
 
-                t5_prefetch_active = needs_os_at_t0 and bool(wallets_needing_t0) and (target_start_ts > time.time())
+                # Prefetch polling runs ONLY in FCFS mode (`mint_mode == "fcfs"`); GTD uses 0 prefetch polls.
+                t5_prefetch_active = (
+                    mint_mode == "fcfs"
+                    and needs_os_at_t0
+                    and bool(wallets_needing_t0)
+                    and (target_start_ts > time.time())
+                )
+                pf_stop_reason = {"reason": "none"}
 
                 async def _run_t5_continuous_prefetch() -> None:
                     t5_targets = list(wallets_needing_t0)
@@ -768,20 +814,42 @@ class MintEngine:
                     probe_deadline = (target_start_ts - 0.25) if len(t5_targets) > 1 else target_broadcast_time
                     fanout_deadline = max(probe_deadline, target_broadcast_time - 0.03)
                     skip_kw = {"skip_rest": True} if is_os_cl_step5 else {}
+                    max_pf_polls = 6
+                    poll_interval_s = 0.500
 
-                    def _record_pf_err(w: WalletAccount, pf_ex: Exception) -> tuple[bool, bool, bool]:
+                    def _record_pf_err(w: WalletAccount, pf_ex: Exception) -> tuple[bool, bool, bool, bool]:
                         stats_rec = pf_telemetry.setdefault(
                             w.address,
                             {"tries": 0, "c429": 0, "cto": 0, "cns": 0, "last_status": "", "ip_label": "Direct"},
                         )
                         stats_rec["tries"] += getattr(pf_ex, "attempts", 1)
-                        stats_rec["c429"] += getattr(pf_ex, "count_429", 0)
-                        stats_rec["cto"] += getattr(pf_ex, "count_timeouts", 0)
-                        stats_rec["cns"] += getattr(pf_ex, "count_not_started", 0)
+                        c429 = getattr(pf_ex, "count_429", 0)
+                        cto = getattr(pf_ex, "count_timeouts", 0)
+                        cns = getattr(pf_ex, "count_not_started", 0)
+                        stats_rec["c429"] += c429
+                        stats_rec["cto"] += cto
+                        stats_rec["cns"] += cns
                         stats_rec["last_status"] = getattr(pf_ex, "last_status", "err")
                         stats_rec["ip_label"] = getattr(pf_ex, "ip_label", stats_rec["ip_label"])
                         ex_l = str(pf_ex).lower()
                         st_code_l = str(stats_rec["last_status"]).lower()
+                        is_429 = (
+                            c429 > 0
+                            or "429" in ex_l
+                            or "rate limit" in ex_l
+                            or (is_os_cl_step5 and self.opensea._mint_429_tripped)
+                        )
+                        if is_429:
+                            pf_stop_reason["reason"] = "429 rate limited"
+                            if is_os_cl_step5:
+                                self.opensea.trip_429_circuit_breaker()
+                        elif cto > 0 or "timeout" in ex_l:
+                            pf_stop_reason["reason"] = "timeout"
+                        elif cns > 0 or "not started" in ex_l or "activation" in ex_l or "unlock" in ex_l:
+                            pf_stop_reason["reason"] = "not started"
+                        else:
+                            pf_stop_reason["reason"] = str(stats_rec["last_status"] or "error")
+
                         is_qty_decr = st_code_l == "quantityexceeded" and wallet_quantities.get(w.address, quantity_per_wallet) > 1
                         is_stage_fatal = (
                             "supply pool exhausted" in ex_l
@@ -807,17 +875,17 @@ class MintEngine:
                             r_pf.os_not_started = stats_rec["cns"]
                             r_pf.os_last_status = stats_rec["last_status"]
                             r_pf.os_ip = stats_rec["ip_label"]
-                        return (is_qty_decr, is_wallet_fatal, is_stage_fatal)
+                        return (is_qty_decr, is_wallet_fatal, is_stage_fatal, is_429)
 
                     async def _fetch_remaining_once(w: WalletAccount) -> None:
                         s_idx, _ = slot_info_t5.get(w.address, (0, 1))
                         if s_idx > 0:
-                            stagger = 0.025 * s_idx
+                            stagger = 0.030 * s_idx
                             if time.time() + stagger >= fanout_deadline:
                                 return
                             await asyncio.sleep(stagger)
                         ip_sem = (
-                            self.opensea.get_ip_slot_semaphore(w.address, limit=2)
+                            self.opensea.get_ip_slot_semaphore(w.address, limit=1)
                             if is_os_cl_step5
                             else None
                         )
@@ -827,6 +895,9 @@ class MintEngine:
                         )
                         for _ in range(2):  # 1 fetch (+1 only if quantity auto-decremented)
                             if self._cancel_requested or any(r.status.startswith("CANCELLED") for r in results):
+                                return
+                            if is_os_cl_step5 and self.opensea._mint_429_tripped:
+                                pf_stop_reason["reason"] = "429 rate limited"
                                 return
                             if time.time() >= fanout_deadline:
                                 return
@@ -839,7 +910,7 @@ class MintEngine:
                                     w_qty,
                                     stage,
                                     max_attempts=1,
-                                    retry_interval_ms=10,
+                                    retry_interval_ms=200,
                                     single_attempt=True,
                                     **skip_kw,
                                 )
@@ -864,18 +935,23 @@ class MintEngine:
                                     )
                                 return
                             except Exception as pf_ex:
-                                is_qty_decr, _, _ = _record_pf_err(w, pf_ex)
+                                is_qty_decr, _, _, is_429 = _record_pf_err(w, pf_ex)
+                                if is_429:
+                                    return
                                 if is_qty_decr:
                                     wallet_quantities[w.address] -= 1
                                     continue
                                 return
 
-                    # Poll ONLY Wallet #1 every 100ms until signatures unlock, then fetch remaining wallets once
+                    # FCFS prefetch: Wallet #1 only, >=500ms between request starts, max 6 polls, stops on 1st 429
                     probe_idx = 0
+                    poll_count = 0
                     while (
                         probe_idx < len(t5_targets)
+                        and poll_count < max_pf_polls
                         and not self._cancel_requested
                         and not any(r.status.startswith("CANCELLED") for r in results)
+                        and not (is_os_cl_step5 and self.opensea._mint_429_tripped)
                         and time.time() < probe_deadline
                     ):
                         probe_w = t5_targets[probe_idx]
@@ -883,6 +959,7 @@ class MintEngine:
                             probe_idx += 1
                             continue
                         t_poll0 = time.time()
+                        poll_count += 1
                         stats_probe = pf_telemetry.setdefault(
                             probe_w.address,
                             {"tries": 0, "c429": 0, "cto": 0, "cns": 0, "last_status": "", "ip_label": "Direct"},
@@ -895,7 +972,7 @@ class MintEngine:
                                 w_qty,
                                 stage,
                                 max_attempts=1,
-                                retry_interval_ms=10,
+                                retry_interval_ms=200,
                                 single_attempt=True,
                                 **skip_kw,
                             )
@@ -910,28 +987,35 @@ class MintEngine:
                                     f"[T-5s] {probe_w.label}: Prefetched calldata at "
                                     f"T-{r_pf.prefetched_at_offset_s:.2f}s (tries={r_pf.os_attempts})"
                                 )
-                                if rem_wallets:
+                                if rem_wallets and not (is_os_cl_step5 and self.opensea._mint_429_tripped):
                                     print(
                                         f"[T-5s] OpenSea signature unlocked — fetching remaining {len(rem_wallets)} wallet(s) once..."
                                     )
                                     await asyncio.gather(*[_fetch_remaining_once(rw) for rw in rem_wallets])
                             break
                         except Exception as pf_ex:
-                            is_qty_decr, is_wallet_fatal, is_stage_fatal = _record_pf_err(probe_w, pf_ex)
+                            is_qty_decr, is_wallet_fatal, is_stage_fatal, is_429 = _record_pf_err(probe_w, pf_ex)
+                            if is_429 or is_stage_fatal:
+                                break
                             if is_qty_decr:
                                 wallet_quantities[probe_w.address] -= 1
                                 continue
-                            if is_stage_fatal:
-                                break
                             if is_wallet_fatal:
                                 probe_idx += 1
                                 continue
+                            if poll_count >= max_pf_polls:
+                                break
                             elapsed_poll = time.time() - t_poll0
-                            wait_next = max(0.0, 0.100 - elapsed_poll)
+                            wait_next = max(0.0, poll_interval_s - elapsed_poll)
                             if time.time() + wait_next >= probe_deadline:
                                 break
                             if wait_next > 0:
                                 await asyncio.sleep(wait_next)
+
+                    if not prefetched_cache and pf_stop_reason["reason"] != "none":
+                        print(f"[T-5s] Prefetched 0/{len(t5_targets)} wallets (reason: {pf_stop_reason['reason']})")
+                    elif not prefetched_cache and t5_targets:
+                        print(f"[T-5s] Prefetched 0/{len(t5_targets)} wallets (reason: stage window closed before T-0)")
 
                 if t5_prefetch_active:
                     await asyncio.gather(_run_t25_warmup_once(), _run_t5_continuous_prefetch())
@@ -965,7 +1049,8 @@ class MintEngine:
 
                 needs_os_at_t0 = len(wallets_needing_t0) > 0
                 use_stage_gate = (
-                    needs_os_at_t0
+                    mint_mode == "fcfs"
+                    and needs_os_at_t0
                     and len(wallets_needing_t0) > 1
                     and stage.start_timestamp > 0
                     and (target_start_ts - time.time()) > -1.5
@@ -989,7 +1074,8 @@ class MintEngine:
                     await asyncio.sleep(min(0.005, max(0.001, rem_final - 0.002)))
             else:
                 use_stage_gate = (
-                    needs_os_at_t0
+                    mint_mode == "fcfs"
+                    and needs_os_at_t0
                     and len(wallets_needing_t0) > 1
                     and stage.start_timestamp > 0
                     and (target_start_ts - time.time()) > -1.5
@@ -1030,29 +1116,23 @@ class MintEngine:
                     try:
                         await self._send_raw_sharded(active_chain, cur_raw, wallet_index)
                         r.broadcast_time_ms = int((time.time() - t0) * 1000)
-                        if r.os_cached:
-                            pf_tag = (
-                                f"T-{r.prefetched_at_offset_s:.2f}s"
-                                if r.prefetched_at_offset_s is not None
-                                else "T-10s"
-                            )
-                            tries_val = r.os_attempts or os_tries
-                            last_st = r.os_last_status or "ok"
-                            ip_lbl = r.os_ip or "Direct"
+                        mode_tag = r.mint_mode or mint_mode
+                        cached_str = "yes" if r.os_cached else "no"
+                        hedged_str = "yes" if r.os_hedged else "no"
+                        if is_presigned and not r.os_cached and r.os_attempts == 0 and r.calldata_time_ms == 0:
                             print(
-                                f"[T-0] {w.label}: cached=yes, prefetched_at={pf_tag}, "
-                                f"OS=0ms (tries={tries_val}, last={last_st}, ip={ip_lbl}) "
-                                f"| RPC={r.broadcast_time_ms}ms"
+                                f"[T-0] {w.label}: mode={mode_tag}, cached=no, "
+                                f"OS=0ms (tries=0, hedged=no, last=direct_seadrop, ip=Direct) | RPC={r.broadcast_time_ms}ms"
                             )
-                        elif is_presigned:
-                            print(f"[T-0] {w.label}: PreSigned | RPC={r.broadcast_time_ms}ms")
                         else:
                             tries_val = r.os_attempts or os_tries
                             last_st = r.os_last_status or "ok"
                             ip_lbl = r.os_ip or "Direct"
+                            os_ms_disp = 0 if r.os_cached else r.calldata_time_ms
                             print(
-                                f"[T-0] {w.label}: cached=no, prefetched_at=none, OS={r.calldata_time_ms}ms "
-                                f"(tries={tries_val}, last={last_st}, ip={ip_lbl}) | RPC={r.broadcast_time_ms}ms"
+                                f"[T-0] {w.label}: mode={mode_tag}, cached={cached_str}, "
+                                f"OS={os_ms_disp}ms (tries={tries_val}, hedged={hedged_str}, "
+                                f"last={last_st}, ip={ip_lbl}) | RPC={r.broadcast_time_ms}ms"
                             )
                         return
                     except Exception as ex:
@@ -1230,15 +1310,20 @@ class MintEngine:
                 "ip_label": "",
                 "fatal_err": None,
                 "wallet_err": None,
+                "hit_429": False,
             }
 
             async def _run_t0_stage_gate() -> None:
                 gate_wallet = wallets_needing_t0[0]
                 gate_qty = wallet_quantities.get(gate_wallet.address, quantity_per_wallet)
                 t_gate_start = time.time()
-                gate_deadline = t_gate_start + 1.5
+                gate_deadline = t_gate_start + 0.800
                 try:
                     while time.time() < gate_deadline and not self._cancel_requested:
+                        if is_os_client_t0 and self.opensea._mint_429_tripped:
+                            gate_result["hit_429"] = True
+                            return
+                        t_gate_req = time.time()
                         os_gate_kw = (
                             {"allow_hedging": False, "skip_rest": True}
                             if is_os_client_t0
@@ -1251,7 +1336,7 @@ class MintEngine:
                                 gate_qty,
                                 stage,
                                 max_attempts=1,
-                                retry_interval_ms=10,
+                                retry_interval_ms=200,
                                 single_attempt=False,
                                 **os_gate_kw,
                             )
@@ -1266,12 +1351,20 @@ class MintEngine:
                             return
                         except Exception as g_ex:
                             gate_result["tries"] += getattr(g_ex, "attempts", 1)
-                            gate_result["c429"] += getattr(g_ex, "count_429", 0)
+                            c429_g = getattr(g_ex, "count_429", 0)
+                            gate_result["c429"] += c429_g
                             gate_result["cto"] += getattr(g_ex, "count_timeouts", 0)
                             gate_result["cns"] += getattr(g_ex, "count_not_started", 0)
                             gate_result["last_status"] = getattr(g_ex, "last_status", "err")
                             gate_result["ip_label"] = getattr(g_ex, "ip_label", "Direct")
                             err_l = str(g_ex).lower()
+                            if c429_g > 0 or "429" in err_l or "rate limit" in err_l or (is_os_client_t0 and self.opensea._mint_429_tripped):
+                                gate_result["hit_429"] = True
+                                gate_result["elapsed_ms"] = int((time.time() - t_gate_start) * 1000)
+                                if is_os_client_t0:
+                                    self.opensea.trip_429_circuit_breaker()
+                                print("[T-0] Stage gate hit 429 — releasing all wallets immediately")
+                                return
                             is_stage_fatal = (
                                 "supply pool exhausted" in err_l or "allocation limit reached" in err_l
                             ) and time.time() >= target_start_ts
@@ -1287,7 +1380,11 @@ class MintEngine:
                                 gate_result["elapsed_ms"] = int((time.time() - t_gate_start) * 1000)
                                 gate_result["wallet_err"] = g_ex
                                 return
-                            await asyncio.sleep(0.008)
+                            wait_g = max(0.0, 0.250 - (time.time() - t_gate_req))
+                            if time.time() + wait_g >= gate_deadline:
+                                break
+                            if wait_g > 0:
+                                await asyncio.sleep(wait_g)
                     gate_result["elapsed_ms"] = int((time.time() - t_gate_start) * 1000)
                 finally:
                     gate_event.set()
@@ -1304,10 +1401,12 @@ class MintEngine:
                         return
 
                 s_idx, s_total = t0_slot_info.get(w.address, (0, 1))
-                # Smart Wave pacing when >4 wallets share an IP; micro-stagger 3rd/4th wallet (25ms) when <=4/IP
+                # Preserve wave pacing when >4 share an IP; in GTD stagger 30ms/wallet on same IP, in FCFS 25ms for 3rd/4th
                 if s_total > 4 and s_idx >= 5:
                     wave_num = s_idx // 5
                     await asyncio.sleep(0.06 * wave_num)
+                elif mint_mode == "gtd" and s_total > 1 and s_idx >= 1:
+                    await asyncio.sleep(0.030 * s_idx)
                 elif s_total <= 4 and s_idx >= 2:
                     await asyncio.sleep(0.025 * (s_idx - 1))
 
@@ -1315,15 +1414,16 @@ class MintEngine:
                 if use_stage_gate and idx == 0 and (
                     gate_result["act"] is not None or gate_result["wallet_err"] is not None
                 ):
+                    pf_rec0 = pf_telemetry.get(w.address, {})
                     if gate_result["wallet_err"] is not None:
                         g_ex = gate_result["wallet_err"]
                         r.calldata_time_ms = gate_result["elapsed_ms"]
-                        r.os_attempts = gate_result["tries"]
+                        r.os_attempts = gate_result["tries"] + pf_rec0.get("tries", 0)
                         r.os_last_status = gate_result["last_status"]
                         r.os_ip = gate_result["ip_label"]
-                        r.os_429s = gate_result["c429"]
-                        r.os_timeouts = gate_result["cto"]
-                        r.os_not_started = gate_result["cns"]
+                        r.os_429s = gate_result["c429"] + pf_rec0.get("c429", 0)
+                        r.os_timeouts = gate_result["cto"] + pf_rec0.get("cto", 0)
+                        r.os_not_started = gate_result["cns"] + pf_rec0.get("cns", 0)
                         r.status = "FAILED"
                         r.error_message = str(g_ex)
                         print(
@@ -1335,12 +1435,13 @@ class MintEngine:
                         return
                     act = gate_result["act"]
                     r.calldata_time_ms = gate_result["elapsed_ms"]
-                    r.os_attempts = gate_result["tries"]
+                    r.os_attempts = gate_result["tries"] + pf_rec0.get("tries", 0)
                     r.os_last_status = gate_result["last_status"]
                     r.os_ip = gate_result["ip_label"]
-                    r.os_429s = gate_result["c429"]
-                    r.os_timeouts = gate_result["cto"]
-                    r.os_not_started = gate_result["cns"]
+                    r.os_429s = gate_result["c429"] + pf_rec0.get("c429", 0)
+                    r.os_timeouts = gate_result["cto"] + pf_rec0.get("cto", 0)
+                    r.os_not_started = gate_result["cns"] + pf_rec0.get("cns", 0)
+                    r.os_hedged = False
                     actual_qty = act.quantity
                     r.quantity = actual_qty
                     wallet_quantities[w.address] = actual_qty
@@ -1348,16 +1449,29 @@ class MintEngine:
                         await asyncio.sleep(min(0.20, max(0.0, target_broadcast_time - time.time())))
                 else:
                     ip_sem = (
-                        self.opensea.get_ip_slot_semaphore(w.address, limit=2)
+                        self.opensea.get_ip_slot_semaphore(w.address, limit=1)
                         if is_os_client_t0
                         else None
                     )
 
                     async def _fetch_action() -> MintAction:
+                        if mint_mode == "gtd":
+                            wallet_max_tries = 3
+                            wallet_budget = 15.0
+                            wallet_hedge = False
+                        else:
+                            used_gate = gate_result["tries"] if (use_stage_gate and idx == 0) else 0
+                            wallet_max_tries = max(1, 4 - used_gate)
+                            wallet_budget = 2.0
+                            wallet_hedge = bool(has_multi_proxies_t0) and (
+                                not getattr(self.opensea, "_mint_429_tripped", False)
+                            )
                         os_extra = (
                             {
-                                "allow_hedging": (has_multi_proxies_t0 or s_total == 1),
+                                "allow_hedging": wallet_hedge,
                                 "skip_rest": (len(wallets_needing_t0) > 2),
+                                "max_budget_seconds": wallet_budget,
+                                "hedge_after_ms": 450,
                             }
                             if is_os_client_t0
                             else {}
@@ -1367,8 +1481,8 @@ class MintEngine:
                             w,
                             w_qty,
                             stage,
-                            max_attempts=self.config.max_retry_attempts,
-                            retry_interval_ms=10,
+                            max_attempts=wallet_max_tries,
+                            retry_interval_ms=50,
                             **os_extra,
                         )
 
@@ -1386,6 +1500,7 @@ class MintEngine:
                             )
                             r.os_last_status = getattr(act, "last_status", "ok")
                             r.os_ip = getattr(act, "ip_label", pf_rec.get("ip_label", "Direct"))
+                            r.os_hedged = bool(getattr(act, "hedged", False))
                             r.os_429s = getattr(act, "count_429", 0) + pf_rec.get("c429", 0) + (
                                 gate_result["c429"] if (use_stage_gate and idx == 0) else 0
                             )

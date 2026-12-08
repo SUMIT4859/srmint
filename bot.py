@@ -767,12 +767,17 @@ class TelegramBot:
             or prefetched_count > 0
             or max((getattr(r, "calldata_time_ms", 0) for r in results), default=0) > 0
         )
+        mode_val = getattr(results[0], "mint_mode", "") if results else ""
+        mode_why = getattr(results[0], "mint_mode_reason", "") if results else ""
         if used_os:
+            mode_line = f"\nMode: {mode_val} ({mode_why})" if mode_val else ""
             summary_lines.append(
                 f"Prefetched: {prefetched_count}/{len(results)} wallets\n"
                 f"OS attempts: {total_os_attempts}, 429s: {total_os_429}, "
-                f"timeouts: {total_os_timeouts}, NotStarted: {total_os_not_started}\n"
+                f"timeouts: {total_os_timeouts}, NotStarted: {total_os_not_started}{mode_line}\n"
             )
+        elif mode_val:
+            summary_lines.append(f"Mode: {mode_val} ({mode_why})\n")
         elif max_total_time > 0:
             summary_lines[-1] = summary_lines[-1] + "\n"
 
