@@ -65,8 +65,15 @@ class WalletMintResult:
     mint_mode_reason: str = ""
 
 
-def resolve_mint_mode(config: AppConfig, stage_label: str) -> tuple[str, str]:
-    """Select GTD vs FCFS OpenSea strategy from config override or stage label."""
+def resolve_mint_mode(
+    config: AppConfig,
+    stage_label: str,
+    session_override: str | None = None,
+) -> tuple[str, str]:
+    """Select GTD vs FCFS OpenSea strategy from Telegram card override, config override, or stage label."""
+    sess_ovr = (session_override or "").strip().lower()
+    if sess_ovr in ("gtd", "fcfs"):
+        return sess_ovr, "Telegram card override"
     override = (getattr(config, "mint_mode", "auto") or "auto").strip().lower()
     if override in ("gtd", "fcfs"):
         return override, "config override"
@@ -178,6 +185,7 @@ class MintEngine:
         custom_gas_usd: float = 0.0,
         transfer_to: str = "",
         on_progress: Callable[[str], asyncio.Future[Any] | Any] | None = None,
+        mint_mode_override: str | None = None,
     ) -> list[WalletMintResult]:
         self._cancel_requested = False
         nonces_reserved = False
@@ -193,7 +201,7 @@ class MintEngine:
             WalletMintResult(wallet=w, quantity=wallet_quantities.get(w.address, quantity_per_wallet))
             for w in wallets
         ]
-        mint_mode, mint_mode_reason = resolve_mint_mode(self.config, stage.label)
+        mint_mode, mint_mode_reason = resolve_mint_mode(self.config, stage.label, mint_mode_override)
         for res in results:
             res.mint_mode = mint_mode
             res.mint_mode_reason = mint_mode_reason

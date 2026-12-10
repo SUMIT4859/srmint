@@ -5391,6 +5391,8 @@ def test_mint_mode_resolution_and_summary_line():
 
     cfg_fcfs = AppConfig(mint_mode="fcfs")
     assert resolve_mint_mode(cfg_fcfs, "GTD") == ("fcfs", "config override")
+    assert resolve_mint_mode(cfg_auto, "Whitelist", session_override="gtd") == ("gtd", "Telegram card override")
+    assert resolve_mint_mode(cfg_gtd, "GTD", session_override="fcfs") == ("fcfs", "Telegram card override")
 
     async def run_summary_check():
         with tempfile.TemporaryDirectory() as td:
@@ -5443,6 +5445,45 @@ def test_mint_mode_resolution_and_summary_line():
                 )
             summary = next(m for m in sent_msgs if "Final Mint Results" in m)
             assert "Mode: gtd (auto: label matched GTD)" in summary, summary
+
+            # Verify Telegram card mode toggle cycles None(Auto) -> GTD -> FCFS -> None and forwards override
+            wl_stage = DropStage(
+                uuid="s_wl", label="Whitelist", stage_type="SIGNED_PRESALE", stage_index=0,
+                start_time="", end_time="", start_timestamp=0, end_timestamp=2147483647,
+                max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+            )
+            bot._card_sessions[200] = {
+                "message_id": 200,
+                "chat_id": 123,
+                "collection": coll,
+                "selected_stage": wl_stage,
+                "quantity": 1,
+                "selected_wallets": [w0],
+                "fast_mode": False,
+                "custom_gas_usd": 0.0,
+                "mint_mode": None,
+                "auto_filtered_stage": "s_wl",
+                "eligibility_cache": {(wl_stage.uuid, w0.address): WalletEligibility(is_eligible=True, max_mintable=1)},
+            }
+            bot.answer_callback = AsyncMock()
+            bot.edit_message = AsyncMock()
+
+            await bot.handle_callback({"id": "cb_m1", "data": "cycle_mint_mode", "message": {"chat": {"id": 123}, "message_id": 200}})
+            assert bot._card_sessions[200]["mint_mode"] == "gtd"
+            mk1 = bot.edit_message.call_args.kwargs["reply_markup"]["inline_keyboard"]
+            assert any(b.get("callback_data") == "cycle_mint_mode" and "GTD" in b.get("text", "") for row in mk1 for b in row)
+
+            await bot.handle_callback({"id": "cb_m2", "data": "cycle_mint_mode", "message": {"chat": {"id": 123}, "message_id": 200}})
+            assert bot._card_sessions[200]["mint_mode"] == "fcfs"
+
+            await bot.handle_callback({"id": "cb_m3", "data": "cycle_mint_mode", "message": {"chat": {"id": 123}, "message_id": 200}})
+            assert bot._card_sessions[200]["mint_mode"] is None
+
+            await bot.handle_callback({"id": "cb_m4", "data": "cycle_mint_mode", "message": {"chat": {"id": 123}, "message_id": 200}})
+            captured_exec = AsyncMock(return_value=fake_res)
+            with patch("minter.engine.MintEngine.execute_mint", captured_exec):
+                await bot.handle_mint_launch(123, 200, job_id="job_card_ovr")
+            assert captured_exec.call_args.kwargs.get("mint_mode_override") == "gtd"
 
     asyncio.run(run_summary_check())
 
