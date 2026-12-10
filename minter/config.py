@@ -100,11 +100,10 @@ class AppConfig:
     opensea_timeout_ms: int = 5000
     max_retry_attempts: int = 30
     retry_interval_ms: int = 10
-    session_heartbeat_interval_seconds: int = 25
+    session_heartbeat_interval_seconds: int = 20
     opensea_api_key: str = ""
     extra_broadcast_rpcs: list[str] = field(default_factory=list)
     opensea_proxies: list[str] = field(default_factory=list)
-    mint_mode: str = "auto"  # auto, gtd, fcfs
     _config_path: str = "config.json"
 
     def get_rpc_for_chain(self, chain_id: int) -> tuple[str, str]:
@@ -243,14 +242,6 @@ class AppConfig:
             except Exception as e:
                 print(f"Warning: Failed to read {proxies_path}: {e}")
 
-        if os.getenv("MINT_MODE"):
-            m_env = os.getenv("MINT_MODE", "auto").strip().lower()
-            if m_env in ("auto", "gtd", "fcfs"):
-                cfg.mint_mode = m_env
-        cfg.mint_mode = (cfg.mint_mode or "auto").strip().lower()
-        if cfg.mint_mode not in ("auto", "gtd", "fcfs"):
-            cfg.mint_mode = "auto"
-
         cfg.opensea_proxies = merged_proxies
         return cfg
 
@@ -284,7 +275,6 @@ class AppConfig:
             "opensea_api_key": self.opensea_api_key,
             "extra_broadcast_rpcs": self.extra_broadcast_rpcs,
             "opensea_proxies": self.opensea_proxies,
-            "mint_mode": self.mint_mode,
         }
         with open(config_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)

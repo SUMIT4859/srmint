@@ -17,7 +17,7 @@ from minter.chain import ChainClient
 from minter.client import CollectionInfo, DropStage, OpenSeaClient, WalletEligibility, get_eth_usd_rate
 from minter.config import AppConfig, mask_proxy_url, parse_proxy_list
 from minter.constants import CHAINS, get_chain_info, get_tx_explorer_url
-from minter.engine import MintEngine, WalletMintResult, resolve_mint_mode
+from minter.engine import MintEngine, WalletMintResult
 from minter.wallet import WalletAccount, WalletManager
 
 
@@ -225,7 +225,6 @@ class TelegramBot:
                 "expected_price_symbol": initial_stage.price_symbol if initial_stage else "ETH",
                 "fast_mode": False,
                 "custom_gas_usd": 0.0,
-                "mint_mode": None,
             }
             self._card_sessions[msg_id] = card_state
             self._active_sessions[chat_id] = card_state
@@ -250,8 +249,6 @@ class TelegramBot:
         fast_mode: bool = bool(session.get("fast_mode", False))
         custom_gas_usd: float = float(session.get("custom_gas_usd", 0.0))
         transfer_to: str = str(session.get("transfer_to", "") or "")
-        mode_override = session.get("mint_mode")
-        eff_mode, _ = resolve_mint_mode(self.config, stage.label, mode_override)
 
         chain_info = get_chain_info(coll.chain_id)
         now = int(time.time())
@@ -379,7 +376,6 @@ class TelegramBot:
             f"💰 <b>Mint Price:</b> {price_display}\n"
             f"🛡️ <b>Price Guard:</b> 🔒 Locked to {guard_label} (Auto-cancels if changed!)\n"
             f"⛽ <b>Gas Mode:</b> {'🔥 <b>GAS WAR ($' + f'{custom_gas_usd:.2f})</b>' if custom_gas_usd > 0 else ('⚡ <b>FAST (Max Priority)</b>' if fast_mode else '🟢 Normal')}\n"
-            f"⚙️ <b>Mint Mode:</b> {'🟢 <b>GTD</b> (15s safe / Guaranteed)' if eff_mode == 'gtd' else '⚡ <b>FCFS</b> (2s fast-fail / Rush)'} ({'Manual' if mode_override in ('gtd', 'fcfs') else 'Auto'})\n"
             f"{transfer_line}"
             f"⏱️ <b>Status:</b> {status_text}\n"
             f"🔢 <b>Quantity per Wallet:</b> {qty}\n\n"
@@ -457,20 +453,12 @@ class TelegramBot:
             {"text": "💵 Set Custom $", "callback_data": "prompt_custom_gas"},
         ])
 
-        if mode_override == "gtd":
-            mode_btn_text = "🟢 Mode: GTD (Manual)"
-        elif mode_override == "fcfs":
-            mode_btn_text = "⚡ Mode: FCFS (Manual)"
-        else:
-            mode_btn_text = f"⚙️ Mode: AUTO ({eff_mode.upper()})"
-
         send_btn_text = (
             f"📤 Send To: {transfer_to[:6]}...{transfer_to[-4:]}"
             if transfer_to
             else "📤 Auto-Send: OFF (/to)"
         )
         buttons.append([
-            {"text": mode_btn_text, "callback_data": "cycle_mint_mode"},
             {"text": send_btn_text, "callback_data": "prompt_transfer_to"},
         ])
 
@@ -709,9 +697,6 @@ class TelegramBot:
             }
             if transfer_to:
                 exec_kwargs["transfer_to"] = transfer_to
-            sess_mode = session.get("mint_mode")
-            if sess_mode in ("gtd", "fcfs"):
-                exec_kwargs["mint_mode_override"] = sess_mode
             results: list[WalletMintResult] = await job_engine.execute_mint(**exec_kwargs)
         except asyncio.CancelledError:
             job_engine.cancel()
@@ -784,17 +769,12 @@ class TelegramBot:
             or prefetched_count > 0
             or max((getattr(r, "calldata_time_ms", 0) for r in results), default=0) > 0
         )
-        mode_val = getattr(results[0], "mint_mode", "") if results else ""
-        mode_why = getattr(results[0], "mint_mode_reason", "") if results else ""
         if used_os:
-            mode_line = f"\nMode: {mode_val} ({mode_why})" if mode_val else ""
             summary_lines.append(
                 f"Prefetched: {prefetched_count}/{len(results)} wallets\n"
                 f"OS attempts: {total_os_attempts}, 429s: {total_os_429}, "
-                f"timeouts: {total_os_timeouts}, NotStarted: {total_os_not_started}{mode_line}\n"
+                f"timeouts: {total_os_timeouts}, NotStarted: {total_os_not_started}\n"
             )
-        elif mode_val:
-            summary_lines.append(f"Mode: {mode_val} ({mode_why})\n")
         elif max_total_time > 0:
             summary_lines[-1] = summary_lines[-1] + "\n"
 
@@ -1314,16 +1294,6 @@ class TelegramBot:
                 else:
                     session["fast_mode"] = False
                     session["custom_gas_usd"] = 0.0
-                await self.render_mint_card(chat_id, msg_id)
-        elif data == "cycle_mint_mode":
-            if session:
-                curr_mode = session.get("mint_mode")
-                if curr_mode not in ("gtd", "fcfs"):
-                    session["mint_mode"] = "gtd"
-                elif curr_mode == "gtd":
-                    session["mint_mode"] = "fcfs"
-                else:
-                    session["mint_mode"] = None
                 await self.render_mint_card(chat_id, msg_id)
         elif data == "prompt_custom_gas":
             await self.answer_callback(

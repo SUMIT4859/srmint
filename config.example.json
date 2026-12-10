@@ -22,8 +22,7 @@
   "opensea_timeout_ms": 5000,
   "max_retry_attempts": 30,
   "retry_interval_ms": 10,
-  "session_heartbeat_interval_seconds": 25,
-  "mint_mode": "auto",
+  "session_heartbeat_interval_seconds": 20,
   "opensea_proxies": []
 }
 

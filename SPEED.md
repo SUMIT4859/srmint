@@ -126,3 +126,36 @@ Live evidence from **Kitty Cats** (2026-12-08 01:45 IST, Robinhood 4663, 8 walle
 ### Honest Limits
 - **Server-side OpenSea latency:** If OpenSea's own backend takes `~700ms` to compute a `MintAction` swap/signature response, **no client-side change makes it `<200ms`**.
 - **Pre-T-0 signature prefetch still unproven:** `Prefetched: 0/8` on Kitty Cats confirms that OpenSea does not reliably return signed calldata ahead of `start_timestamp` on all stages — early prefetch availability on strict drops remains unproven.
+
+---
+
+## THE NOTTIES Post-Mortem & One Unified Fast Path (No Mode Toggle)
+
+### Live Comparison Across 3 Drops (Why Modes Were Removed)
+- **Kitty Cats (GTD, before hedge cap):** `8` wallets -> `112` OS attempts, `98 x 429`, OpenSea max `1870ms` (avg `450ms`), `Prefetched: 0/8`, `8/8` success (`14.0` tries/wallet self-inflicted 429 storm).
+- **Hood Mainframes (GTD stage mis-classified as FCFS):** `18` wallets -> `32` OS attempts, `0 x 429`, `2` timeouts, OpenSea max `1506ms` (avg `460ms`), `Prefetched: 0/18`, `18/18` success (`1.8` tries/wallet).
+- **The Notties (GTD, auto-matched):** `11` wallets -> `13` OS attempts, `0 x 429`, `0` timeouts, OpenSea max `432ms` (avg `308ms`), RPC max `298ms` (avg `213ms`), On-chain `0.17s` (avg `0.06s`), Total `0.82s`, `Prefetched: 0/11`, `11/11` success (`1.2` tries/wallet).
+
+### Key Takeaways
+1. Hedge capping (`max(2, active_IPs)`), `>=400ms` 429 backoff, and `15ms` timeout failover eliminated the 429 storm (`14.0 -> 1.2` attempts/wallet).
+2. `Prefetched` was `0` on **all three live drops** (`0/8`, `0/18`, `0/11`) — OpenSea did not return signed calldata ahead of `T-0`.
+3. Maintaining separate `GTD` vs `FCFS` paths and manual Telegram mode buttons caused stage mis-classification (`Hood Mainframes`) and forced manual toggling for the user. Replacing both with **one unified fast path** keeps aggressive sub-second first-try speed AND a patient recovery tail without any user toggles.
+
+### The Unified Fast Path (Every Stage Identical)
+- **Removed completely:** `mint_mode` config / `MINT_MODE` env var, stage-label auto-detection (`resolve_mint_mode`), Telegram `AUTO/GTD/FCFS` card toggle (`cycle_mint_mode`), and summary `Mode:` line.
+- **T-0 Burst:** All wallets needing T-0 fire immediately in parallel (`0ms` wait, no stage gate, no waiting for Wallet #1). Per-IP semaphore stays `Semaphore(4)` (`0ms` wave stagger when `<=4` wallets/IP; `0.06s * wave` preserved if `>4/IP`).
+- **Hedge & 429 Circuit Breaker:** Fires 1 speculative alternate-IP hedge ONLY if a wallet's primary call stays pending past **`350ms`**, routed to the least-loaded healthy IP and capped per mint at **`max(2, active_IPs)`**. First `429` disables hedging and polling for the rest of the mint (`_mint_429_tripped`).
+- **Fast Aggressive Window + Patient Recovery Tail:**
+  - First **`2.0s`**: **`0.75s`** per-attempt HTTP timeout; on timeout, cool timed-out IP `1.0s` and failover onto a healthy alternate IP in **`15ms`**. HTTP `5xx` retries in **`15ms`** (zero `200–250ms` error sleeps).
+  - HTTP `429`: honours `Retry-After`, else **`400ms` -> `800ms` + up to `100ms` jitter** with **`800ms` per-IP cooldown** (never retries a `429` faster than `400ms`).
+  - Patient tail (`2.0s`–`15.0s`, max **`6`** attempts/wallet): relaxes socket timeout to `2.5s` so temporarily throttled/slow wallets recover up to **`15.0s`** total, while decoded `InsufficientMintsRemainingError` / `NotEligible` / `MaxMinted` errors stop retries **immediately** (attempt 1) so sold-out FCFS drops fail fast cleanly.
+- **Pre-T-0 Polling:** Multi-wallet T-5s prefetch polling stays OFF. Keeps the single `T-10` Wallet #1 probe + single `T-2.5s` real `MintAction` warmup (retaining the opportunistic `OS=0ms` cache path if early unlocked).
+
+### Connection Pooling, Slot Ranking & S2 Latency Instrumentation
+- **Shared HTTP/2 IP Pool (`minter/client.py`):** Replaced per-wallet OpenSea clients with **one shared persistent HTTP/2 `httpx.AsyncClient` per IP slot (`_ip_clients`)**, keeping per-wallet `authorization` + `cookie: access_token=...` headers strictly isolated and clearing client cookies after every response. Background KeepAlive heartbeats ping `gql.opensea.io` across active IP slots every **`20s`**.
+- **T-2.5s Slow-IP Pruning & Ranking:** At `T-2.5s`, `warmup_hedge_clients` refreshes live warm RTTs per IP slot, logs `[T-2.5] IP ranking: ...`, and `rebalance_slow_slots_for_t0(..., max_warm_ms=90.0)` moves wallets off `>90ms` slow proxies onto faster `<90ms` slots up to `4/IP`.
+- **`[T-0]` Per-Wallet Latency Breakdown:**
+  `[T-0] {label}: OS={ms}ms (tries={n}, hedged={yes/no}, ip={ip}, ttfb={ms}ms, queue={ms}ms) | RPC={ms}ms`
+  - `queue` measures time spent waiting on the per-IP concurrency slot before the HTTP request starts.
+  - `ttfb` measures HTTP response latency from request dispatch to first response parsed (`Direct` vs proxy TTFB).
+- **Where the `308ms` OpenSea Average Goes (Pending Next Live Capture):** This instrumentation isolates client queueing (`queue=`) vs network/OpenSea server time (`ttfb=`) on the next live mint. **Do not claim `<200ms` until measured live:** if `ttfb` itself remains `>200ms` with `queue=0ms`, OpenSea's backend computation time cannot be beaten in Python client code, and the remaining levers in priority order are **(1) fewer/lower-latency US-East proxies, (2) higher Direct VPS IP share, and (3) query weight**.

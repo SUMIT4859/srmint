@@ -4125,7 +4125,7 @@ def test_cross_ip_hedging_75ms_and_emergency_rest():
             assert False, "Expected exhaustion failure"
         except RuntimeError as exh_err:
             assert "supply pool exhausted" in str(exh_err).lower()
-            assert exhaust_calls["n"] == 2, f"Expected 2 attempts max when sold out at T-0, got {exhaust_calls['n']}"
+            assert exhaust_calls["n"] == 1, f"Expected immediate stop (1 attempt) when sold out at T-0, got {exhaust_calls['n']}"
 
         # S7: 2 consecutive GQL 429s inside T-0 trigger ONE emergency REST race
         gql_429_calls = {"n": 0}
@@ -4903,8 +4903,8 @@ def test_gtd_mode_simple_fast_path_8_wallets():
         assert all(r.status == "SUCCESS" for r in res), res
         assert gql_calls["n"] == 8, f"Expected exact 8 OpenSea calls for 8 GTD wallets, got {gql_calls['n']}"
         assert total_os_attempts == 8, f"Expected os_attempts sum == 8, got {total_os_attempts}"
-        assert hedge_calls["n"] == 0, f"GTD mode must never hedge, got {hedge_calls['n']}"
-        assert all(not r.os_hedged and r.os_cached and r.mint_mode == "gtd" for r in res)
+        assert hedge_calls["n"] == 0, f"Unified fast path must never hedge <350ms, got {hedge_calls['n']}"
+        assert all(not r.os_hedged and r.os_cached for r in res)
 
         # Scheduled GTD stage (Kitty Cats pattern: NotStarted until start_ts):
         # T-10 probes W1 once, 0 T-5s prefetch polls, 0 stage gate polls, exact 8 T-0 OS calls
@@ -4955,8 +4955,8 @@ def test_gtd_mode_simple_fast_path_8_wallets():
         assert all(r.status == "SUCCESS" for r in res_sched), res_sched
         assert pre_t0_probe_calls["n"] <= 1, f"Expected <=1 T-10 probe and 0 T-5s prefetch in GTD, got {pre_t0_probe_calls['n']}"
         assert t0_scheduled_calls["n"] == 8, f"Expected exact 8 T-0 OS calls for 8 GTD wallets, got {t0_scheduled_calls['n']}"
-        assert hedge_calls["n"] == 0, f"Fast GTD (<240ms) must not hedge, got {hedge_calls['n']}"
-        assert all(not r.os_hedged and not r.os_cached and r.mint_mode == "gtd" for r in res_sched)
+        assert hedge_calls["n"] == 0, f"Fast GTD (<350ms) must not hedge, got {hedge_calls['n']}"
+        assert all(not r.os_hedged and not r.os_cached for r in res_sched)
 
         # Tail-outlier GTD protection: 7 fast (50ms) wallets do NOT hedge, while 1 stalled (600ms) wallet
         # automatically triggers 1 cross-IP hedge at 240ms and succeeds fast without waiting 600ms!
@@ -5023,8 +5023,8 @@ def test_gtd_mode_simple_fast_path_8_wallets():
         assert tail_hedge_calls["n"] == 1, f"Expected ONLY the 1 stalled (>240ms) wallet to hedge, got {tail_hedge_calls['n']}"
         assert res_tail[3].os_hedged is True
         assert all(not res_tail[i].os_hedged for i in range(8) if i != 3)
-        assert max(r.calldata_time_ms for r in res_tail) < 420 and tail_elapsed < 0.65, (
-            f"320ms tail hedge must rescue 600ms stalled wallet cleanly, peak={max(r.calldata_time_ms for r in res_tail)}ms elapsed={tail_elapsed:.2f}s"
+        assert max(r.calldata_time_ms for r in res_tail) < 450 and tail_elapsed < 0.65, (
+            f"350ms tail hedge must rescue 600ms stalled wallet cleanly, peak={max(r.calldata_time_ms for r in res_tail)}ms elapsed={tail_elapsed:.2f}s"
         )
 
     asyncio.run(run_test())
@@ -5233,7 +5233,7 @@ def test_429_backoff_cooloff_and_global_circuit_breaker():
             os_multi._hedge_clients[slot] = hc
 
         act_no_hedge = await os_multi.get_mint_action_hot(
-            coll, w1, 1, stage, max_attempts=4, hedge_after_ms=450, max_budget_seconds=2.0, skip_rest=True
+            coll, w1, 1, stage, max_attempts=4, hedge_after_ms=450, max_budget_seconds=2.0, skip_rest=True, request_timeout_s=1.0
         )
         assert act_no_hedge.calldata == b"\x99\x99"
         assert hedge_hits["n"] == 0, f"Circuit breaker must disable hedging, got {hedge_hits['n']} hedges"
@@ -5282,126 +5282,165 @@ def test_429_backoff_cooloff_and_global_circuit_breaker():
     asyncio.run(run_test())
 
 
-def test_gtd_15s_budget_vs_fcfs_2s_budget():
-    """Verify GTD 15s budget survives two 429s + 1s response (~2.6s) while FCFS 2s budget stops around 2.0s."""
+def test_unified_15s_patient_budget_and_immediate_exhaust_stop():
+    """Verify every stage (GTD or FCFS) survives >2.0s onto 15s patient tail, while exhausted/ineligible stop immediately."""
     from minter.client import CollectionInfo, DropStage, OpenSeaClient
+    from minter.engine import MintEngine, NonceTracker
     from minter.wallet import WalletAccount
 
     async def run_test():
         coll = CollectionInfo(
-            name="BudgetTest", slug="budget-test", contract_address="0x" + "6" * 40,
+            name="UnifiedBudget", slug="unified-budget", contract_address="0x" + "6" * 40,
             image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=0, max_supply=100, stages=[],
         )
-        gtd_stage = DropStage(
-            uuid="s_b_gtd", label="GTD", stage_type="SIGNED_PRESALE", stage_index=0,
-            start_time="", end_time="", start_timestamp=int(time.time()), end_timestamp=int(time.time()) + 200,
-            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
-        )
-        fcfs_stage = DropStage(
-            uuid="s_b_fcfs", label="FCFS", stage_type="SIGNED_PRESALE", stage_index=0,
-            start_time="", end_time="", start_timestamp=int(time.time()), end_timestamp=int(time.time()) + 200,
-            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
-        )
         proxies = ["http://u:p@10.0.4.1:8000", "http://u:p@10.0.4.2:8000"]
-        w1 = WalletAccount("0x" + "9" * 64, label="BG1")
+        w1 = WalletAccount("0x" + "9" * 64, label="UB1")
 
-        # Two 429s with Retry-After: 1 (~1.0s + ~1.0s = ~2.0s) + 0.25s 3rd attempt = ~2.25s total (>2.0s FCFS budget)
-        attempt_n = {"n": 0}
+        # 1) Stage labelled FCFS STILL failing past 2.0s (two 1s 429s + 0.25s slow reply) keeps retrying & succeeds by 15s
+        for lbl in ("FCFS", "GTD"):
+            NonceTracker.reset()
+            start_ts = time.time() + 0.05
+            stage = DropStage(
+                uuid=f"s_ub_{lbl}", label=lbl, stage_type="SIGNED_PRESALE", stage_index=0,
+                start_time="", end_time="", start_timestamp=start_ts, end_timestamp=start_ts + 200,
+                max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+            )
+            attempt_n = {"n": 0}
 
-        async def two_429_then_slow_ok(url, json=None, headers=None):
-            attempt_n["n"] += 1
+            async def two_429_then_ok(url, json=None, headers=None):
+                if time.time() < start_ts:
+                    r_ns = MagicMock()
+                    r_ns.status_code = 200
+                    r_ns.headers = {}
+                    r_ns.json = lambda: {"data": {"swap": {"actions": [], "errors": [{"__typename": "DropStageNotStartedError"}]}}}
+                    return r_ns
+                attempt_n["n"] += 1
+                r = MagicMock()
+                if attempt_n["n"] <= 2:
+                    r.status_code = 429
+                    r.headers = {"retry-after": "1"}
+                else:
+                    r.headers = {}
+                    await asyncio.sleep(0.25)
+                    r.status_code = 200
+                    r.json = lambda: {"data": {"swap": {"actions": [{"transactionSubmissionData": {"to": "0x" + "8" * 40, "data": "0x7777", "value": "0"}}], "errors": []}}}
+                return r
+
+            os_u = OpenSeaClient(api_key="k", proxies=proxies)
+            os_u.assign_wallet_proxies([w1])
+            os_u.authenticate_all_wallets = AsyncMock()
+            wc = AsyncMock()
+            wc.is_closed = False
+            wc.post = two_429_then_ok
+            os_u._wallet_clients[w1.address.lower()] = wc
+            for slot in os_u._active_ip_slots():
+                hc = AsyncMock()
+                hc.is_closed = False
+                hc.post = two_429_then_ok
+                os_u._hedge_clients[slot] = hc
+
+            cfg = AppConfig()
+            cfg.broadcast_lead_ms = 0
+            t0 = time.time()
+            res = await MintEngine(cfg, _make_mock_chain_for_wallets([w1]), os_u).execute_mint(
+                coll, stage, [w1], quantity_per_wallet=1
+            )
+            elapsed = time.time() - t0
+            assert res[0].status == "SUCCESS", f"{lbl} stage should recover past 2.0s within 15s budget: {res}"
+            assert 2.10 <= elapsed < 15.0, f"{lbl} expected recovery past 2.0s, elapsed={elapsed:.2f}s"
+            assert attempt_n["n"] == 3
+
+        # 2) Supply-exhausted & NotEligible stop IMMEDIATELY on attempt 1 (zero 15s spinning!)
+        os_exh = OpenSeaClient(api_key="k", proxies=proxies)
+        os_exh.assign_wallet_proxies([w1])
+        exh_calls = {"n": 0}
+        fcfs_live = DropStage(
+            uuid="s_exh_now", label="FCFS", stage_type="SIGNED_PRESALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=time.time() - 0.1, end_timestamp=time.time() + 200,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+
+        async def sold_out_post(url, json=None, headers=None):
+            exh_calls["n"] += 1
             r = MagicMock()
-            if attempt_n["n"] <= 2:
-                r.status_code = 429
-                r.headers = {"retry-after": "1"}
-            else:
-                r.headers = {}
-                await asyncio.sleep(0.25)
-                r.status_code = 200
-                r.json = lambda: {"data": {"swap": {"actions": [{"transactionSubmissionData": {"to": "0x" + "8" * 40, "data": "0x7777", "value": "0"}}], "errors": []}}}
+            r.status_code = 200
+            r.headers = {}
+            r.json = lambda: {"data": {"swap": {"actions": [], "errors": [{"__typename": "InsufficientMintsRemainingError"}]}}}
             return r
 
-        # 1) FCFS (2.0s budget): stops at 2.0s budget before running 3rd attempt
-        os_fcfs = OpenSeaClient(api_key="k", proxies=proxies)
-        os_fcfs.assign_wallet_proxies([w1])
-        fc_post = AsyncMock()
-        fc_post.is_closed = False
-        fc_post.post = two_429_then_slow_ok
-        os_fcfs._wallet_clients[w1.address.lower()] = fc_post
-        for slot in os_fcfs._active_ip_slots():
-            hc = AsyncMock()
-            hc.is_closed = False
-            hc.post = two_429_then_slow_ok
-            os_fcfs._hedge_clients[slot] = hc
-
-        t_fcfs = time.time()
+        wc_ex = AsyncMock()
+        wc_ex.is_closed = False
+        wc_ex.post = sold_out_post
+        os_exh._wallet_clients[w1.address.lower()] = wc_ex
+        t_ex0 = time.time()
         try:
-            await os_fcfs.get_mint_action_hot(
-                coll, w1, 1, fcfs_stage, max_attempts=4, max_budget_seconds=2.0, allow_hedging=False, skip_rest=True
+            await os_exh.get_mint_action_hot(
+                coll, w1, 1, fcfs_live, max_attempts=6, max_budget_seconds=15.0, allow_hedging=False, skip_rest=True
             )
-            assert False, "Expected FCFS 2.0s budget to stop before attempt 3 runs"
-        except RuntimeError:
-            fcfs_elapsed = time.time() - t_fcfs
-            assert fcfs_elapsed < 2.25, f"FCFS should fail fast near 2.0s budget, took {fcfs_elapsed:.2f}s"
+            assert False, "Expected SupplyExhausted to fail fast"
+        except RuntimeError as ex:
+            assert "supply pool exhausted" in str(ex).lower()
+            assert exh_calls["n"] == 1, f"Expected immediate stop at 1 attempt on sold out, got {exh_calls['n']}"
+            assert (time.time() - t_ex0) < 0.25
 
-        # 2) GTD (15.0s budget): survives both 1s 429 backoffs and succeeds on attempt 3!
-        attempt_n["n"] = 0
-        os_gtd = OpenSeaClient(api_key="k", proxies=proxies)
-        os_gtd.assign_wallet_proxies([w1])
-        gtd_post = AsyncMock()
-        gtd_post.is_closed = False
-        gtd_post.post = two_429_then_slow_ok
-        os_gtd._wallet_clients[w1.address.lower()] = gtd_post
-        for slot in os_gtd._active_ip_slots():
-            hc = AsyncMock()
-            hc.is_closed = False
-            hc.post = two_429_then_slow_ok
-            os_gtd._hedge_clients[slot] = hc
+        # 3) HTTP 500 uses fast ~15ms retry (NO 200-250ms error sleep anywhere!)
+        os_exh.reset_mint_state()
+        err_calls = {"n": 0}
 
-        t_gtd = time.time()
-        act_gtd = await os_gtd.get_mint_action_hot(
-            coll, w1, 1, gtd_stage, max_attempts=3, max_budget_seconds=15.0, allow_hedging=False, skip_rest=True
+        async def one_500_then_ok(url, json=None, headers=None):
+            err_calls["n"] += 1
+            r = MagicMock()
+            r.headers = {}
+            if err_calls["n"] == 1:
+                r.status_code = 500
+                r.text = "err"
+            else:
+                r.status_code = 200
+                r.json = lambda: {"data": {"swap": {"actions": [{"transactionSubmissionData": {"to": "0x" + "8" * 40, "data": "0xabcd", "value": "0"}}], "errors": []}}}
+            return r
+
+        wc_ex.post = one_500_then_ok
+        t_500 = time.time()
+        act_500 = await os_exh.get_mint_action_hot(
+            coll, w1, 1, fcfs_live, max_attempts=6, max_budget_seconds=15.0, allow_hedging=False, skip_rest=True
         )
-        gtd_elapsed = time.time() - t_gtd
-        assert act_gtd.calldata == b"\x77\x77"
-        assert gtd_elapsed >= 2.10, f"Expected GTD to wait out two 1s 429 backoffs + attempt 3, elapsed={gtd_elapsed:.2f}s"
+        el_500 = time.time() - t_500
+        assert act_500.calldata == b"\xab\xcd"
+        assert el_500 < 0.12, f"Expected zero 200-250ms 5xx sleep (fast 15ms retry), took {el_500:.3f}s"
 
     asyncio.run(run_test())
 
 
-def test_mint_mode_resolution_and_summary_line():
-    """Verify resolve_mint_mode auto/override detection and Telegram summary Mode line."""
+def test_no_mode_toggle_and_identical_stage_timing():
+    """Verify mode toggle/config/summary are completely removed and GTD/FCFS labels run the exact same path."""
+    import contextlib
+    import io
+    import json
     from unittest.mock import patch
     from bot import TelegramBot
-    from minter.client import CollectionInfo, DropStage, WalletEligibility
-    from minter.engine import WalletMintResult, resolve_mint_mode
-    from minter.wallet import WalletManager
+    import minter.engine as eng_mod
+    from minter.client import CollectionInfo, DropStage, MintAction, OpenSeaClient, WalletEligibility
+    from minter.engine import MintEngine, NonceTracker, WalletMintResult
+    from minter.wallet import WalletAccount, WalletManager
 
-    cfg_auto = AppConfig()
-    assert resolve_mint_mode(cfg_auto, "GTD") == ("gtd", "auto: label matched GTD")
-    assert resolve_mint_mode(cfg_auto, "GTD Phase 1") == ("gtd", "auto: label matched GTD")
-    assert resolve_mint_mode(cfg_auto, "Guaranteed") == ("gtd", "auto: label matched GTD")
-    assert resolve_mint_mode(cfg_auto, "Guaranteed Allowlist") == ("gtd", "auto: label matched GTD")
-    assert resolve_mint_mode(cfg_auto, "FCFS") == ("fcfs", "auto: default FCFS")
-    assert resolve_mint_mode(cfg_auto, "Whitelist") == ("fcfs", "auto: default FCFS")
-    assert resolve_mint_mode(cfg_auto, "Public") == ("fcfs", "auto: default FCFS")
+    assert not hasattr(eng_mod, "resolve_mint_mode"), "resolve_mint_mode must be completely removed"
+    cfg_check = AppConfig()
+    assert not hasattr(cfg_check, "mint_mode"), "mint_mode must not exist on AppConfig"
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        cfg_file = tmp / "config.json"
+        cfg_check.save(str(cfg_file))
+        saved_json = json.loads(cfg_file.read_text(encoding="utf-8"))
+        assert "mint_mode" not in saved_json
 
-    cfg_gtd = AppConfig(mint_mode="gtd")
-    assert resolve_mint_mode(cfg_gtd, "FCFS") == ("gtd", "config override")
-
-    cfg_fcfs = AppConfig(mint_mode="fcfs")
-    assert resolve_mint_mode(cfg_fcfs, "GTD") == ("fcfs", "config override")
-    assert resolve_mint_mode(cfg_auto, "Whitelist", session_override="gtd") == ("gtd", "Telegram card override")
-    assert resolve_mint_mode(cfg_gtd, "GTD", session_override="fcfs") == ("fcfs", "Telegram card override")
-
-    async def run_summary_check():
+    async def run_check():
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             bcfg = AppConfig()
             bcfg.telegram_bot_token = "fake:tok"
             bcfg._config_path = str(tmp / "config.json")
             wm = WalletManager(str(tmp / "wallets.json"))
-            w0 = wm.add_wallet("0x" + "1" * 64, label="M1")
+            w0 = wm.add_wallet("0x" + "1" * 64, label="U1")
             bot = TelegramBot(bcfg, wm)
             bot.chain = MagicMock()
             bot.chain.get_eth_price_usd = AsyncMock(return_value=2500.0)
@@ -5415,81 +5454,125 @@ def test_mint_mode_resolution_and_summary_line():
             bot.edit_message = AsyncMock()
             bot.delete_message = AsyncMock()
             coll = CollectionInfo(
-                name="Kitty", slug="kitty", contract_address="0x" + "3" * 40,
+                name="Unified", slug="unified", contract_address="0x" + "3" * 40,
                 image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=0, max_supply=100, stages=[],
             )
-            stage = DropStage(
-                uuid="s_mode", label="GTD", stage_type="SIGNED_PRESALE", stage_index=0,
-                start_time="", end_time="", start_timestamp=0, end_timestamp=2147483647,
-                max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
-            )
-            fake_res = [
-                WalletMintResult(
-                    wallet=w0, quantity=1, tx_hash="0x" + "a" * 64, status="SUCCESS",
-                    gas_used=120000, explorer_url="https://example.com",
-                    broadcast_time_ms=40, calldata_time_ms=120, confirm_time_seconds=0.05,
-                    total_time_seconds=0.16, os_attempts=1, os_last_status="ok",
-                    os_ip="Direct", mint_mode="gtd", mint_mode_reason="auto: label matched GTD",
-                )
-            ]
-            with patch("minter.engine.MintEngine.execute_mint", AsyncMock(return_value=fake_res)):
-                await bot.handle_mint_launch(
-                    1, 2, job_id="job_mode",
-                    session={
-                        "collection": coll,
-                        "selected_stage": stage,
-                        "quantity": 1,
-                        "selected_wallets": [w0],
-                        "eligibility_cache": {(stage.uuid, w0.address): WalletEligibility(is_eligible=True, max_mintable=1)},
-                    },
-                )
-            summary = next(m for m in sent_msgs if "Final Mint Results" in m)
-            assert "Mode: gtd (auto: label matched GTD)" in summary, summary
-
-            # Verify Telegram card mode toggle cycles None(Auto) -> GTD -> FCFS -> None and forwards override
             wl_stage = DropStage(
                 uuid="s_wl", label="Whitelist", stage_type="SIGNED_PRESALE", stage_index=0,
                 start_time="", end_time="", start_timestamp=0, end_timestamp=2147483647,
                 max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
             )
             bot._card_sessions[200] = {
-                "message_id": 200,
-                "chat_id": 123,
-                "collection": coll,
-                "selected_stage": wl_stage,
-                "quantity": 1,
-                "selected_wallets": [w0],
-                "fast_mode": False,
-                "custom_gas_usd": 0.0,
-                "mint_mode": None,
+                "message_id": 200, "chat_id": 123, "collection": coll, "selected_stage": wl_stage,
+                "quantity": 1, "selected_wallets": [w0], "fast_mode": False, "custom_gas_usd": 0.0,
                 "auto_filtered_stage": "s_wl",
                 "eligibility_cache": {(wl_stage.uuid, w0.address): WalletEligibility(is_eligible=True, max_mintable=1)},
             }
-            bot.answer_callback = AsyncMock()
-            bot.edit_message = AsyncMock()
+            await bot.render_mint_card(123, 200)
+            card_txt = bot.edit_message.call_args.args[2]
+            card_mk = bot.edit_message.call_args.kwargs["reply_markup"]["inline_keyboard"]
+            assert "Mint Mode:" not in card_txt
+            assert all(b.get("callback_data") != "cycle_mint_mode" for row in card_mk for b in row)
 
-            await bot.handle_callback({"id": "cb_m1", "data": "cycle_mint_mode", "message": {"chat": {"id": 123}, "message_id": 200}})
-            assert bot._card_sessions[200]["mint_mode"] == "gtd"
-            mk1 = bot.edit_message.call_args.kwargs["reply_markup"]["inline_keyboard"]
-            assert any(b.get("callback_data") == "cycle_mint_mode" and "GTD" in b.get("text", "") for row in mk1 for b in row)
+            fake_res = [
+                WalletMintResult(
+                    wallet=w0, quantity=1, tx_hash="0x" + "a" * 64, status="SUCCESS",
+                    gas_used=120000, explorer_url="https://example.com",
+                    broadcast_time_ms=40, calldata_time_ms=120, confirm_time_seconds=0.05,
+                    total_time_seconds=0.16, os_attempts=1, os_last_status="ok", os_ip="Direct",
+                    os_ttfb_ms=115, os_queue_ms=2,
+                )
+            ]
+            with patch("minter.engine.MintEngine.execute_mint", AsyncMock(return_value=fake_res)):
+                await bot.handle_mint_launch(123, 200, job_id="job_nomode")
+            summary = next(m for m in sent_msgs if "Final Mint Results" in m)
+            assert "Mode:" not in summary, summary
 
-            await bot.handle_callback({"id": "cb_m2", "data": "cycle_mint_mode", "message": {"chat": {"id": 123}, "message_id": 200}})
-            assert bot._card_sessions[200]["mint_mode"] == "fcfs"
+        # Verify GTD and FCFS stage labels execute the exact same timing kwargs on MintEngine & emit ttfb/queue logs
+        captured_kwargs: dict[str, dict] = {}
+        log_buf = io.StringIO()
+        for lbl in ("GTD", "FCFS"):
+            NonceTracker.reset()
+            stg = DropStage(
+                uuid=f"s_eq_{lbl}", label=lbl, stage_type="SIGNED_PRESALE", stage_index=0,
+                start_time="", end_time="", start_timestamp=time.time() + 0.05, end_timestamp=time.time() + 200,
+                max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+            )
+            os_c = OpenSeaClient(api_key="k", proxies=["http://u:p@10.0.1.1:8000"])
+            w_eq = WalletAccount("0x" + "2" * 64, label="EQ")
+            os_c.assign_wallet_proxies([w_eq])
+            os_c.authenticate_all_wallets = AsyncMock()
 
-            await bot.handle_callback({"id": "cb_m3", "data": "cycle_mint_mode", "message": {"chat": {"id": 123}, "message_id": 200}})
-            assert bot._card_sessions[200]["mint_mode"] is None
+            async def spy_hot(c, w, qty, st, **kwargs):
+                if kwargs.get("single_attempt"):
+                    raise RuntimeError("Waiting for OpenSea stage activation...")
+                captured_kwargs[lbl] = dict(kwargs)
+                return MintAction(target="0x" + "8" * 40, value=0, calldata=b"\xab\xcd", ttfb_ms=88)
 
-            await bot.handle_callback({"id": "cb_m4", "data": "cycle_mint_mode", "message": {"chat": {"id": 123}, "message_id": 200}})
-            captured_exec = AsyncMock(return_value=fake_res)
-            with patch("minter.engine.MintEngine.execute_mint", captured_exec):
-                await bot.handle_mint_launch(123, 200, job_id="job_card_ovr")
-            assert captured_exec.call_args.kwargs.get("mint_mode_override") == "gtd"
+            os_c.get_mint_action_hot = spy_hot
+            cfg = AppConfig()
+            cfg.broadcast_lead_ms = 0
+            with contextlib.redirect_stdout(log_buf):
+                await MintEngine(cfg, _make_mock_chain_for_wallets([w_eq]), os_c).execute_mint(
+                    coll, stg, [w_eq], quantity_per_wallet=1
+                )
+        out_txt = log_buf.getvalue()
+        assert "ttfb=88ms" in out_txt and "queue=" in out_txt, out_txt
+        assert "mode=" not in out_txt.lower(), out_txt
+        assert captured_kwargs["GTD"] == captured_kwargs["FCFS"], captured_kwargs
+        assert captured_kwargs["GTD"]["max_attempts"] == 6
+        assert captured_kwargs["GTD"]["max_budget_seconds"] == 15.0
+        assert captured_kwargs["GTD"]["hedge_after_ms"] == 350
 
-    asyncio.run(run_summary_check())
+    asyncio.run(run_check())
+
+
+def test_shared_ip_http2_pool_20s_heartbeat_and_90ms_ranking():
+    """Verify shared per-IP HTTP/2 pool with cookie isolation, 20s heartbeat, >90ms slot pruning, and ttfb/queue logs."""
+    import inspect
+    from minter.client import OpenSeaClient
+    from minter.wallet import WalletAccount
+
+    cfg = AppConfig()
+    assert cfg.session_heartbeat_interval_seconds == 20
+    assert inspect.signature(OpenSeaClient.start_heartbeat).parameters["interval_seconds"].default == 20
+
+    async def run_test():
+        proxies = ["http://u:p@10.0.6.1:8000", "http://u:p@10.0.6.2:8000"]
+        os_client = OpenSeaClient(proxies=proxies)
+        wallets = [WalletAccount("0x" + f"{i:064x}", label=f"P{i}") for i in range(1, 5)]
+        os_client._slot_latency_ms = {None: 21.0, proxies[0]: 42.0, proxies[1]: 60.0}
+        os_client.assign_wallet_proxies(wallets)
+        # Proxy 2 degrades >90ms after initial assignment before T-2.5s rebalance
+        os_client._slot_latency_ms[proxies[1]] = 115.0
+
+        # Two wallets sharing the same IP slot must share ONE httpx.AsyncClient pool (http2=True)
+        # while sending strictly isolated per-wallet Authorization + Cookie headers
+        os_client._wallet_proxy_map[wallets[0].address.lower()] = proxies[0]
+        os_client._wallet_proxy_map[wallets[1].address.lower()] = proxies[0]
+        os_client._wallet_tokens[wallets[0].address.lower()] = "jwt_wallet_0"
+        os_client._wallet_tokens[wallets[1].address.lower()] = "jwt_wallet_1"
+        c0 = await os_client.get_wallet_client(wallets[0].address)
+        c1 = await os_client.get_wallet_client(wallets[1].address)
+        assert c0 is c1 and c0 is os_client._ip_clients[proxies[0]]
+        h0 = os_client._get_headers(wallets[0].address, slug="drop")
+        h1 = os_client._get_headers(wallets[1].address, slug="drop")
+        assert h0["authorization"] == "Bearer jwt_wallet_0" and h0["cookie"] == "access_token=jwt_wallet_0"
+        assert h1["authorization"] == "Bearer jwt_wallet_1" and h1["cookie"] == "access_token=jwt_wallet_1"
+        assert len(c0.cookies) == 0
+
+        # >90ms warm proxy is moved onto faster <90ms slots cleanly & ranking formats fast-first
+        dropped = os_client.rebalance_slow_slots_for_t0(wallets, max_per_ip=4)
+        assert len(dropped) == 1 and "10.0.6.2:8000" in dropped[0], dropped
+        ranking = os_client.format_ip_ranking(dropped)
+        assert "Direct=21ms" in ranking and "10.0.6.2:8000=115ms(moved)" in ranking, ranking
+        await os_client.close()
+
+    asyncio.run(run_test())
 
 
 def test_18_wallet_hedge_cap_and_fast_timeout_failover():
-    """Verify 18-wallet FCFS uses 420ms hedge threshold + per-mint hedge cap and recovers in 15ms from 0.75s timeouts."""
+    """Verify 18-wallet unified burst uses 350ms hedge threshold + per-mint hedge cap and recovers in 15ms from 0.75s timeouts."""
     from minter.client import CollectionInfo, DropStage, OpenSeaClient
     from minter.engine import MintEngine, NonceTracker
     from minter.wallet import WalletAccount
@@ -5503,22 +5586,28 @@ def test_18_wallet_hedge_cap_and_fast_timeout_failover():
             name="Mainframes", slug="mainframes", contract_address="0x" + "5" * 40,
             image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=0, max_supply=500, stages=[],
         )
-        t0_stage = DropStage(
-            uuid="s_mf", label="FCFS", stage_type="SIGNED_PRESALE", stage_index=0,
-            start_time="", end_time="", start_timestamp=time.time() - 0.1, end_timestamp=time.time() + 200,
+        # Case 1: 18 wallets responding in 280ms (<350ms) at T-0 -> 0 hedges fired; 18 exact OS attempts!
+        sched_1 = time.time() + 0.08
+        t0_stage1 = DropStage(
+            uuid="s_mf_1", label="FCFS", stage_type="SIGNED_PRESALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=sched_1, end_timestamp=sched_1 + 200,
             max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
         )
-
-        # Case 1: 18 wallets responding in 330ms (<420ms) -> 0 hedges fired; 18 exact OS attempts!
         os_client = OpenSeaClient(api_key="k", proxies=proxies)
         os_client.assign_wallet_proxies(wallets)
         os_client.authenticate_all_wallets = AsyncMock()
         primary_calls = {"n": 0}
         hedge_calls = {"n": 0}
 
-        async def ok_330ms(url, json=None, headers=None):
+        async def ok_280ms(url, json=None, headers=None):
+            if time.time() < sched_1:
+                r0 = MagicMock()
+                r0.status_code = 200
+                r0.headers = {}
+                r0.json = lambda: {"data": {"swap": {"actions": [], "errors": [{"__typename": "DropStageNotStartedError"}]}}}
+                return r0
             primary_calls["n"] += 1
-            await asyncio.sleep(0.33)
+            await asyncio.sleep(0.28)
             r = MagicMock()
             r.status_code = 200
             r.headers = {}
@@ -5537,7 +5626,7 @@ def test_18_wallet_hedge_cap_and_fast_timeout_failover():
         for w in wallets:
             wc = AsyncMock()
             wc.is_closed = False
-            wc.post = ok_330ms
+            wc.post = ok_280ms
             os_client._wallet_clients[w.address.lower()] = wc
         for slot in os_client._active_ip_slots():
             hc = AsyncMock()
@@ -5548,17 +5637,30 @@ def test_18_wallet_hedge_cap_and_fast_timeout_failover():
         cfg = AppConfig()
         cfg.broadcast_lead_ms = 0
         res1 = await MintEngine(cfg, _make_mock_chain_for_wallets(wallets), os_client).execute_mint(
-            coll, t0_stage, wallets, quantity_per_wallet=1
+            coll, t0_stage1, wallets, quantity_per_wallet=1
         )
         assert all(r.status == "SUCCESS" for r in res1)
-        assert primary_calls["n"] == 18 and hedge_calls["n"] == 0, f"330ms burst must not hedge (<420ms): p={primary_calls['n']} h={hedge_calls['n']}"
+        assert primary_calls["n"] == 18 and hedge_calls["n"] == 0, f"280ms burst must not hedge (<350ms): p={primary_calls['n']} h={hedge_calls['n']}"
+        print(f"[18-WALLET-280ms] primary={primary_calls['n']}, hedge={hedge_calls['n']}, total={primary_calls['n'] + hedge_calls['n']}")
 
-        # Case 2: All 18 wallets stall at 550ms -> per-mint cap stops hedge storm at <=6 (len(active_slots)), not 18!
+        # Case 2: All 18 wallets stall at 550ms -> 350ms hedging fires, capped at <=6 (max(2, active_IPs))
         NonceTracker.reset()
         primary_calls["n"] = 0
         hedge_calls["n"] = 0
+        sched_2 = time.time() + 0.08
+        t0_stage2 = DropStage(
+            uuid="s_mf_2", label="FCFS", stage_type="SIGNED_PRESALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=sched_2, end_timestamp=sched_2 + 200,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
 
         async def slow_550ms(url, json=None, headers=None):
+            if time.time() < sched_2:
+                r0 = MagicMock()
+                r0.status_code = 200
+                r0.headers = {}
+                r0.json = lambda: {"data": {"swap": {"actions": [], "errors": [{"__typename": "DropStageNotStartedError"}]}}}
+                return r0
             primary_calls["n"] += 1
             await asyncio.sleep(0.55)
             r = MagicMock()
@@ -5571,13 +5673,18 @@ def test_18_wallet_hedge_cap_and_fast_timeout_failover():
             os_client._wallet_clients[w.address.lower()].post = slow_550ms
 
         res2 = await MintEngine(cfg, _make_mock_chain_for_wallets(wallets), os_client).execute_mint(
-            coll, t0_stage, wallets, quantity_per_wallet=1
+            coll, t0_stage2, wallets, quantity_per_wallet=1
         )
         assert all(r.status == "SUCCESS" for r in res2)
-        assert hedge_calls["n"] <= 6, f"Per-mint hedge cap must keep 18-wallet burst bounded <=6, got {hedge_calls['n']}"
-        assert (primary_calls["n"] + hedge_calls["n"]) <= 24
+        total_18_calls = primary_calls["n"] + hedge_calls["n"]
+        print(f"[18-WALLET-550ms] primary={primary_calls['n']}, hedge={hedge_calls['n']}, total={total_18_calls}")
+        assert 1 <= hedge_calls["n"] <= 6, f"Expected 350ms hedge capped at 1..6 for 18 wallets, got {hedge_calls['n']}"
+        assert total_18_calls <= 24
+        assert all(r.os_ttfb_ms > 0 and r.os_queue_ms >= 0 for r in res2)
 
-        # Case 3: Hung socket (>0.75s FCFS timeout) recovers in ~15ms on alternate IP without 225ms penalty (<1.05s total)
+        t0_stage = t0_stage2
+
+        # Case 3: Hung socket (>0.75s default aggressive timeout in first 2.0s) recovers in ~15ms on alternate IP
         os_to = OpenSeaClient(api_key="k", proxies=proxies[:2])
         w1 = wallets[0]
         os_to.assign_wallet_proxies([w1])
@@ -5607,12 +5714,12 @@ def test_18_wallet_hedge_cap_and_fast_timeout_failover():
 
         t_to = time.time()
         act_to = await os_to.get_mint_action_hot(
-            coll, w1, 1, t0_stage, max_attempts=4, max_budget_seconds=2.0, allow_hedging=False, skip_rest=True, request_timeout_s=0.75
+            coll, w1, 1, t0_stage, max_attempts=6, max_budget_seconds=15.0, allow_hedging=False, skip_rest=True
         )
         elapsed_to = time.time() - t_to
         assert act_to.calldata == b"\xca\x11"
         assert act_to.count_timeouts == 1
-        assert elapsed_to < 0.95, f"Expected 0.75s timeout + 15ms failover <0.95s, took {elapsed_to:.2f}s"
+        assert elapsed_to < 0.95, f"Expected 0.75s default timeout + 15ms failover <0.95s, took {elapsed_to:.2f}s"
 
     asyncio.run(run_test())
 
@@ -5622,8 +5729,9 @@ if __name__ == "__main__":
     test_gtd_mode_simple_fast_path_8_wallets()
     test_fcfs_450ms_hedge_no_200ms_premature_hedge_and_max4_cap()
     test_429_backoff_cooloff_and_global_circuit_breaker()
-    test_gtd_15s_budget_vs_fcfs_2s_budget()
-    test_mint_mode_resolution_and_summary_line()
+    test_unified_15s_patient_budget_and_immediate_exhaust_stop()
+    test_no_mode_toggle_and_identical_stage_timing()
+    test_shared_ip_http2_pool_20s_heartbeat_and_90ms_ranking()
     test_signed_stage_t5_prefetch_caches_and_skips_t0_opensea()
     test_mixed_prefetch_and_uncached_falls_back_to_gate_without_blocking()
     test_verified_seadrop_error_selectors_and_decode_uint256_args()

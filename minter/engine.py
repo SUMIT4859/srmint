@@ -61,26 +61,8 @@ class WalletMintResult:
     os_hedged: bool = False
     os_cached: bool = False
     prefetched_at_offset_s: float | None = None
-    mint_mode: str = ""
-    mint_mode_reason: str = ""
-
-
-def resolve_mint_mode(
-    config: AppConfig,
-    stage_label: str,
-    session_override: str | None = None,
-) -> tuple[str, str]:
-    """Select GTD vs FCFS OpenSea strategy from Telegram card override, config override, or stage label."""
-    sess_ovr = (session_override or "").strip().lower()
-    if sess_ovr in ("gtd", "fcfs"):
-        return sess_ovr, "Telegram card override"
-    override = (getattr(config, "mint_mode", "auto") or "auto").strip().lower()
-    if override in ("gtd", "fcfs"):
-        return override, "config override"
-    lbl = (stage_label or "").lower()
-    if "gtd" in lbl or "guaranteed" in lbl:
-        return "gtd", "auto: label matched GTD"
-    return "fcfs", "auto: default FCFS"
+    os_ttfb_ms: int = 0
+    os_queue_ms: int = 0
 
 
 class NonceTracker:
@@ -185,7 +167,6 @@ class MintEngine:
         custom_gas_usd: float = 0.0,
         transfer_to: str = "",
         on_progress: Callable[[str], asyncio.Future[Any] | Any] | None = None,
-        mint_mode_override: str | None = None,
     ) -> list[WalletMintResult]:
         self._cancel_requested = False
         nonces_reserved = False
@@ -201,15 +182,10 @@ class MintEngine:
             WalletMintResult(wallet=w, quantity=wallet_quantities.get(w.address, quantity_per_wallet))
             for w in wallets
         ]
-        mint_mode, mint_mode_reason = resolve_mint_mode(self.config, stage.label, mint_mode_override)
-        for res in results:
-            res.mint_mode = mint_mode
-            res.mint_mode_reason = mint_mode_reason
         if isinstance(self.opensea, OpenSeaClient):
             active_slots_cnt = len(self.opensea._active_ip_slots())
-            max_mint_hedges = 2 if mint_mode == "gtd" else max(2, active_slots_cnt)
+            max_mint_hedges = max(2, active_slots_cnt)
             self.opensea.reset_mint_state(max_hedges=max_mint_hedges)
-        print(f"[Mint] Mode selected: {mint_mode} ({mint_mode_reason}) for stage '{stage.label}'")
 
         async def notify(msg: str) -> None:
             if on_progress:
@@ -285,10 +261,11 @@ class MintEngine:
 
         # Start background heartbeat if scheduled wait is required
         if is_scheduled:
+            hb_interval = min(20, max(5, int(getattr(self.config, "session_heartbeat_interval_seconds", 20) or 20)))
             self.opensea.start_heartbeat(
                 collection.slug,
                 wallets,
-                interval_seconds=self.config.session_heartbeat_interval_seconds,
+                interval_seconds=hb_interval,
             )
 
         try:
@@ -768,6 +745,11 @@ class MintEngine:
                         return
                     try:
                         os_cl = await self.opensea.get_client()
+                        if is_os_cl_step5 and len(self.opensea._active_ip_slots()) > 1:
+                            try:
+                                await self.opensea.warmup_hedge_clients(collection.slug)
+                            except Exception:
+                                pass
                         if is_os_cl_step5 and wallets_needing_t0 and self.opensea.proxies:
                             try:
                                 if not all(
@@ -778,11 +760,13 @@ class MintEngine:
                             except Exception:
                                 pass
                             dropped_slow = self.opensea.rebalance_slow_slots_for_t0(
-                                wallets_needing_t0, max_warm_ms=95.0, max_per_ip=4
+                                wallets_needing_t0, max_warm_ms=90.0, max_per_ip=4
                             )
+                            ranking_str = self.opensea.format_ip_ranking(dropped_slow)
+                            if ranking_str:
+                                print(f"[T-2.5] IP ranking: {ranking_str}")
                             if dropped_slow:
-                                print(f"[T-2.5] Dropped slow IP slot(s) for T-0: {', '.join(dropped_slow)}")
-                        w_clients = [await self.opensea.get_wallet_client(w.address) for w in wallets]
+                                print(f"[T-2.5] Dropped slow (>90ms) IP slot(s) for T-0: {', '.join(dropped_slow)}")
                         gen_hdrs = (
                             self.opensea._get_headers(slug=collection.slug, include_api_key=False)
                             if is_os_cl_step5
@@ -805,9 +789,21 @@ class MintEngine:
                                 warm_coros.append(active_chain.rpc_request("eth_blockNumber", [], use_fallback=True))
                         if is_os_cl_step5 and self.opensea.api_key and len(wallets_needing_t0) <= 2:
                             warm_coros.append(self.opensea.warmup_rest())
-                        if is_os_cl_step5 and len(self.opensea._active_ip_slots()) > 1:
-                            warm_coros.append(self.opensea.warmup_hedge_clients(collection.slug))
-                        for w, w_cl in zip(wallets, w_clients):
+                        seen_warm_clients: set[int] = set()
+                        for w in wallets:
+                            mock_cl = (
+                                self.opensea._wallet_clients.get(w.address.lower())
+                                if is_os_cl_step5
+                                else None
+                            )
+                            if is_os_cl_step5:
+                                w_cl = mock_cl if (mock_cl is not None and not getattr(mock_cl, "is_closed", False)) else await self.opensea.get_ip_client(self.opensea.get_wallet_proxy(w.address))
+                            else:
+                                w_cl = await self.opensea.get_wallet_client(w.address)
+                            if is_os_cl_step5 and mock_cl is None:
+                                if id(w_cl) in seen_warm_clients:
+                                    continue
+                                seen_warm_clients.add(id(w_cl))
                             w_hdrs = (
                                 self.opensea._get_headers(w.address, slug=collection.slug, include_api_key=False)
                                 if is_os_cl_step5
@@ -934,23 +930,20 @@ class MintEngine:
                     try:
                         await self._send_raw_sharded(active_chain, cur_raw, wallet_index)
                         r.broadcast_time_ms = int((time.time() - t0) * 1000)
-                        mode_tag = r.mint_mode or mint_mode
-                        cached_str = "yes" if r.os_cached else "no"
                         hedged_str = "yes" if r.os_hedged else "no"
                         if is_presigned and not r.os_cached and r.os_attempts == 0 and r.calldata_time_ms == 0:
                             print(
-                                f"[T-0] {w.label}: mode={mode_tag}, cached=no, "
-                                f"OS=0ms (tries=0, hedged=no, last=direct_seadrop, ip=Direct) | RPC={r.broadcast_time_ms}ms"
+                                f"[T-0] {w.label}: OS=0ms (tries=0, hedged=no, ip=Direct, ttfb=0ms, queue=0ms) | "
+                                f"RPC={r.broadcast_time_ms}ms"
                             )
                         else:
                             tries_val = r.os_attempts or os_tries
-                            last_st = r.os_last_status or "ok"
                             ip_lbl = r.os_ip or "Direct"
                             os_ms_disp = 0 if r.os_cached else r.calldata_time_ms
                             print(
-                                f"[T-0] {w.label}: mode={mode_tag}, cached={cached_str}, "
-                                f"OS={os_ms_disp}ms (tries={tries_val}, hedged={hedged_str}, "
-                                f"last={last_st}, ip={ip_lbl}) | RPC={r.broadcast_time_ms}ms"
+                                f"[T-0] {w.label}: OS={os_ms_disp}ms (tries={tries_val}, hedged={hedged_str}, "
+                                f"ip={ip_lbl}, ttfb={r.os_ttfb_ms}ms, queue={r.os_queue_ms}ms) | "
+                                f"RPC={r.broadcast_time_ms}ms"
                             )
                         return
                     except Exception as ex:
@@ -1137,23 +1130,14 @@ class MintEngine:
                     wallet_hedge = bool(has_multi_proxies_t0) and (
                         not getattr(self.opensea, "_mint_429_tripped", False)
                     )
-                    if mint_mode == "gtd":
-                        wallet_max_tries = 5
-                        wallet_budget = 15.0
-                        req_timeout_s = 3.0
-                        hedge_ms = 320
-                    else:
-                        wallet_max_tries = 4
-                        wallet_budget = 2.0
-                        req_timeout_s = 0.75
-                        hedge_ms = 280 if len(wallets_needing_t0) <= 6 else 420
+                    # Unified fast path across every stage: 350ms hedge, 0.75s aggressive timeout (first 2.0s),
+                    # patient retry up to 15.0s / max 6 tries, immediate fatal stop on exhausted/ineligible.
                     os_extra = (
                         {
                             "allow_hedging": wallet_hedge,
                             "skip_rest": (len(wallets_needing_t0) > 2),
-                            "max_budget_seconds": wallet_budget,
-                            "hedge_after_ms": hedge_ms,
-                            "request_timeout_s": req_timeout_s,
+                            "max_budget_seconds": 15.0,
+                            "hedge_after_ms": 350,
                         }
                         if is_os_client_t0
                         else {}
@@ -1163,17 +1147,20 @@ class MintEngine:
                         w,
                         w_qty,
                         stage,
-                        max_attempts=wallet_max_tries,
+                        max_attempts=6,
                         retry_interval_ms=10,
                         **os_extra,
                     )
 
                 async with pipeline_sem:
                     try:
+                        t_q0 = time.time()
                         if ip_sem is not None:
                             async with ip_sem:
+                                r.os_queue_ms = int((time.time() - t_q0) * 1000)
                                 act = await _fetch_action()
                         else:
+                            r.os_queue_ms = int((time.time() - t_q0) * 1000)
                             act = await _fetch_action()
                         pf_rec = pf_telemetry.get(w.address, {})
                         r.calldata_time_ms = int((time.time() - t_call_start) * 1000)
@@ -1181,6 +1168,7 @@ class MintEngine:
                         r.os_last_status = getattr(act, "last_status", "ok")
                         r.os_ip = getattr(act, "ip_label", pf_rec.get("ip_label", "Direct"))
                         r.os_hedged = bool(getattr(act, "hedged", False))
+                        r.os_ttfb_ms = int(getattr(act, "ttfb_ms", 0) or 0)
                         r.os_429s = getattr(act, "count_429", 0) + pf_rec.get("c429", 0)
                         r.os_timeouts = getattr(act, "count_timeouts", 0) + pf_rec.get("cto", 0)
                         r.os_not_started = getattr(act, "count_not_started", 0) + pf_rec.get("cns", 0)
@@ -1193,6 +1181,7 @@ class MintEngine:
                         r.os_attempts = getattr(ex, "attempts", 1) + pf_rec.get("tries", 0)
                         r.os_last_status = getattr(ex, "last_status", "err")
                         r.os_ip = getattr(ex, "ip_label", pf_rec.get("ip_label", "Direct"))
+                        r.os_ttfb_ms = int(getattr(ex, "ttfb_ms", 0) or 0)
                         r.os_429s = getattr(ex, "count_429", 0) + pf_rec.get("c429", 0)
                         r.os_timeouts = getattr(ex, "count_timeouts", 0) + pf_rec.get("cto", 0)
                         r.os_not_started = getattr(ex, "count_not_started", 0) + pf_rec.get("cns", 0)
@@ -1200,7 +1189,8 @@ class MintEngine:
                         r.error_message = str(ex)
                         print(
                             f"[T-0] {w.label}: OS FAILED ({r.calldata_time_ms}ms, "
-                            f"tries={r.os_attempts}, last={r.os_last_status}, ip={r.os_ip}) -> {ex}"
+                            f"tries={r.os_attempts}, last={r.os_last_status}, ip={r.os_ip}, "
+                            f"ttfb={r.os_ttfb_ms}ms, queue={r.os_queue_ms}ms) -> {ex}"
                         )
                         if getattr(ex, "attempt_log", None):
                             print(f"  [attempts] {w.label}: {ex.attempt_log}")
