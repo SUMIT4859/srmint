@@ -5023,8 +5023,8 @@ def test_gtd_mode_simple_fast_path_8_wallets():
         assert tail_hedge_calls["n"] == 1, f"Expected ONLY the 1 stalled (>240ms) wallet to hedge, got {tail_hedge_calls['n']}"
         assert res_tail[3].os_hedged is True
         assert all(not res_tail[i].os_hedged for i in range(8) if i != 3)
-        assert max(r.calldata_time_ms for r in res_tail) < 350 and tail_elapsed < 0.60, (
-            f"240ms tail hedge must rescue 600ms stalled wallet cleanly, peak={max(r.calldata_time_ms for r in res_tail)}ms elapsed={tail_elapsed:.2f}s"
+        assert max(r.calldata_time_ms for r in res_tail) < 420 and tail_elapsed < 0.65, (
+            f"320ms tail hedge must rescue 600ms stalled wallet cleanly, peak={max(r.calldata_time_ms for r in res_tail)}ms elapsed={tail_elapsed:.2f}s"
         )
 
     asyncio.run(run_test())
@@ -5447,7 +5447,137 @@ def test_mint_mode_resolution_and_summary_line():
     asyncio.run(run_summary_check())
 
 
+def test_18_wallet_hedge_cap_and_fast_timeout_failover():
+    """Verify 18-wallet FCFS uses 420ms hedge threshold + per-mint hedge cap and recovers in 15ms from 0.75s timeouts."""
+    from minter.client import CollectionInfo, DropStage, OpenSeaClient
+    from minter.engine import MintEngine, NonceTracker
+    from minter.wallet import WalletAccount
+
+    NonceTracker.reset()
+
+    async def run_test():
+        proxies = [f"http://u:p@10.0.5.{i}:8000" for i in range(1, 6)]
+        wallets = [WalletAccount("0x" + f"{i:064x}", label=f"M{i}") for i in range(1, 19)]
+        coll = CollectionInfo(
+            name="Mainframes", slug="mainframes", contract_address="0x" + "5" * 40,
+            image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=0, max_supply=500, stages=[],
+        )
+        t0_stage = DropStage(
+            uuid="s_mf", label="FCFS", stage_type="SIGNED_PRESALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=time.time() - 0.1, end_timestamp=time.time() + 200,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+
+        # Case 1: 18 wallets responding in 330ms (<420ms) -> 0 hedges fired; 18 exact OS attempts!
+        os_client = OpenSeaClient(api_key="k", proxies=proxies)
+        os_client.assign_wallet_proxies(wallets)
+        os_client.authenticate_all_wallets = AsyncMock()
+        primary_calls = {"n": 0}
+        hedge_calls = {"n": 0}
+
+        async def ok_330ms(url, json=None, headers=None):
+            primary_calls["n"] += 1
+            await asyncio.sleep(0.33)
+            r = MagicMock()
+            r.status_code = 200
+            r.headers = {}
+            r.json = lambda: {"data": {"swap": {"actions": [{"transactionSubmissionData": {"to": "0x" + "8" * 40, "data": "0xbeef", "value": "0"}}], "errors": []}}}
+            return r
+
+        async def fast_alt(url, json=None, headers=None):
+            hedge_calls["n"] += 1
+            await asyncio.sleep(0.02)
+            r = MagicMock()
+            r.status_code = 200
+            r.headers = {}
+            r.json = lambda: {"data": {"swap": {"actions": [{"transactionSubmissionData": {"to": "0x" + "8" * 40, "data": "0xdead", "value": "0"}}], "errors": []}}}
+            return r
+
+        for w in wallets:
+            wc = AsyncMock()
+            wc.is_closed = False
+            wc.post = ok_330ms
+            os_client._wallet_clients[w.address.lower()] = wc
+        for slot in os_client._active_ip_slots():
+            hc = AsyncMock()
+            hc.is_closed = False
+            hc.post = fast_alt
+            os_client._hedge_clients[slot] = hc
+
+        cfg = AppConfig()
+        cfg.broadcast_lead_ms = 0
+        res1 = await MintEngine(cfg, _make_mock_chain_for_wallets(wallets), os_client).execute_mint(
+            coll, t0_stage, wallets, quantity_per_wallet=1
+        )
+        assert all(r.status == "SUCCESS" for r in res1)
+        assert primary_calls["n"] == 18 and hedge_calls["n"] == 0, f"330ms burst must not hedge (<420ms): p={primary_calls['n']} h={hedge_calls['n']}"
+
+        # Case 2: All 18 wallets stall at 550ms -> per-mint cap stops hedge storm at <=6 (len(active_slots)), not 18!
+        NonceTracker.reset()
+        primary_calls["n"] = 0
+        hedge_calls["n"] = 0
+
+        async def slow_550ms(url, json=None, headers=None):
+            primary_calls["n"] += 1
+            await asyncio.sleep(0.55)
+            r = MagicMock()
+            r.status_code = 200
+            r.headers = {}
+            r.json = lambda: {"data": {"swap": {"actions": [{"transactionSubmissionData": {"to": "0x" + "8" * 40, "data": "0xbeef", "value": "0"}}], "errors": []}}}
+            return r
+
+        for w in wallets:
+            os_client._wallet_clients[w.address.lower()].post = slow_550ms
+
+        res2 = await MintEngine(cfg, _make_mock_chain_for_wallets(wallets), os_client).execute_mint(
+            coll, t0_stage, wallets, quantity_per_wallet=1
+        )
+        assert all(r.status == "SUCCESS" for r in res2)
+        assert hedge_calls["n"] <= 6, f"Per-mint hedge cap must keep 18-wallet burst bounded <=6, got {hedge_calls['n']}"
+        assert (primary_calls["n"] + hedge_calls["n"]) <= 24
+
+        # Case 3: Hung socket (>0.75s FCFS timeout) recovers in ~15ms on alternate IP without 225ms penalty (<1.05s total)
+        os_to = OpenSeaClient(api_key="k", proxies=proxies[:2])
+        w1 = wallets[0]
+        os_to.assign_wallet_proxies([w1])
+        os_to.reset_mint_state()
+
+        async def hang_2s(url, json=None, headers=None):
+            await asyncio.sleep(2.0)
+            return MagicMock()
+
+        async def instant_ok(url, json=None, headers=None):
+            await asyncio.sleep(0.02)
+            r = MagicMock()
+            r.status_code = 200
+            r.headers = {}
+            r.json = lambda: {"data": {"swap": {"actions": [{"transactionSubmissionData": {"to": "0x" + "8" * 40, "data": "0xca11", "value": "0"}}], "errors": []}}}
+            return r
+
+        wcl_hang = AsyncMock()
+        wcl_hang.is_closed = False
+        wcl_hang.post = hang_2s
+        os_to._wallet_clients[w1.address.lower()] = wcl_hang
+        for slot in os_to._active_ip_slots():
+            hc = AsyncMock()
+            hc.is_closed = False
+            hc.post = instant_ok
+            os_to._hedge_clients[slot] = hc
+
+        t_to = time.time()
+        act_to = await os_to.get_mint_action_hot(
+            coll, w1, 1, t0_stage, max_attempts=4, max_budget_seconds=2.0, allow_hedging=False, skip_rest=True, request_timeout_s=0.75
+        )
+        elapsed_to = time.time() - t_to
+        assert act_to.calldata == b"\xca\x11"
+        assert act_to.count_timeouts == 1
+        assert elapsed_to < 0.95, f"Expected 0.75s timeout + 15ms failover <0.95s, took {elapsed_to:.2f}s"
+
+    asyncio.run(run_test())
+
+
 if __name__ == "__main__":
+    test_18_wallet_hedge_cap_and_fast_timeout_failover()
     test_gtd_mode_simple_fast_path_8_wallets()
     test_fcfs_450ms_hedge_no_200ms_premature_hedge_and_max4_cap()
     test_429_backoff_cooloff_and_global_circuit_breaker()

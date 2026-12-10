@@ -198,7 +198,9 @@ class MintEngine:
             res.mint_mode = mint_mode
             res.mint_mode_reason = mint_mode_reason
         if isinstance(self.opensea, OpenSeaClient):
-            self.opensea.reset_mint_state()
+            active_slots_cnt = len(self.opensea._active_ip_slots())
+            max_mint_hedges = 2 if mint_mode == "gtd" else max(2, active_slots_cnt)
+            self.opensea.reset_mint_state(max_hedges=max_mint_hedges)
         print(f"[Mint] Mode selected: {mint_mode} ({mint_mode_reason}) for stage '{stage.label}'")
 
         async def notify(msg: str) -> None:
@@ -1131,16 +1133,18 @@ class MintEngine:
                         wallet_max_tries = 5
                         wallet_budget = 15.0
                         req_timeout_s = 3.0
+                        hedge_ms = 320
                     else:
                         wallet_max_tries = 4
                         wallet_budget = 2.0
-                        req_timeout_s = 1.0
+                        req_timeout_s = 0.75
+                        hedge_ms = 280 if len(wallets_needing_t0) <= 6 else 420
                     os_extra = (
                         {
                             "allow_hedging": wallet_hedge,
                             "skip_rest": (len(wallets_needing_t0) > 2),
                             "max_budget_seconds": wallet_budget,
-                            "hedge_after_ms": 240,
+                            "hedge_after_ms": hedge_ms,
                             "request_timeout_s": req_timeout_s,
                         }
                         if is_os_client_t0

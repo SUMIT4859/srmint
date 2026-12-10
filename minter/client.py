@@ -311,19 +311,27 @@ class OpenSeaClient:
         self._mint_429_logged: bool = False
         self._mint_exhausted_err: str | None = None
         self._mint_exhausted_stage: str | None = None
+        self._mint_hedges_used: int = 0
+        self._mint_max_hedges: int | None = None
         self._ip_429_cooloff: dict[str | None, float] = {}
+        self._ip_timeout_cooloff: dict[str | None, float] = {}
+        self._slot_inflight: dict[str | None, int] = {}
         self._heartbeat_task: asyncio.Task | None = None
         self._heartbeat_tasks: dict[str, asyncio.Task] = {}  # slug -> heartbeat task
         self._authenticated_wallets: set[str] = set()  # address -> authenticated
         self._wallet_stage_elig_cache: dict[tuple[str, str], dict[str, WalletEligibility]] = {}
 
-    def reset_mint_state(self) -> None:
-        """Reset per-mint 429 circuit breaker, exhaustion stop, and per-IP cooldowns cleanly at mint start."""
+    def reset_mint_state(self, max_hedges: int | None = None) -> None:
+        """Reset per-mint 429 breaker, hedge budget, exhaustion stop, and cooldowns cleanly at mint start."""
         self._mint_429_tripped = False
         self._mint_429_logged = False
         self._mint_exhausted_err = None
         self._mint_exhausted_stage = None
+        self._mint_hedges_used = 0
+        self._mint_max_hedges = max_hedges
         self._ip_429_cooloff.clear()
+        self._ip_timeout_cooloff.clear()
+        self._slot_inflight.clear()
 
     def trip_429_circuit_breaker(self) -> bool:
         """Activate global per-mint 429 circuit breaker once and log on first trigger."""
@@ -335,7 +343,8 @@ class OpenSeaClient:
         return first
 
     def _slot_is_cooled(self, slot: str | None) -> bool:
-        return time.time() < self._ip_429_cooloff.get(slot, 0.0)
+        now = time.time()
+        return now < max(self._ip_429_cooloff.get(slot, 0.0), self._ip_timeout_cooloff.get(slot, 0.0))
 
     def _active_ip_slots(self) -> list[str | None]:
         now = time.time()
@@ -349,10 +358,14 @@ class OpenSeaClient:
         self._wallet_proxy_map.clear()
         self._proxy_cooloff.clear()
         self._ip_429_cooloff.clear()
+        self._ip_timeout_cooloff.clear()
+        self._slot_inflight.clear()
         self._mint_429_tripped = False
         self._mint_429_logged = False
         self._mint_exhausted_err = None
         self._mint_exhausted_stage = None
+        self._mint_hedges_used = 0
+        self._mint_max_hedges = None
         self._slot_latency_ms.clear()
         self._slot_failed.clear()
         self._authenticated_wallets.clear()
@@ -574,24 +587,28 @@ class OpenSeaClient:
     async def get_alternate_wallet_client(
         self, wallet_address: str
     ) -> tuple[httpx.AsyncClient | None, str | None]:
-        """Return a warm HTTP/2 client on a DIFFERENT healthy uncooled IP slot."""
-        now = time.time()
+        """Return a warm HTTP/2 client on a DIFFERENT healthy uncooled IP slot balanced by live load."""
         primary_slot = self.get_wallet_proxy(wallet_address)
         other_slots = [
             s for s in self._active_ip_slots()
-            if s != primary_slot and s not in self._slot_failed and now >= self._ip_429_cooloff.get(s, 0.0)
+            if s != primary_slot and s not in self._slot_failed and not self._slot_is_cooled(s)
         ]
         if not other_slots:
             return None, primary_slot
         measured = [s for s in other_slots if s in self._slot_latency_ms]
         if measured:
             fastest = min(self._slot_latency_ms[s] for s in measured)
-            fast_alts = [s for s in measured if self._slot_latency_ms[s] <= max(150.0, fastest + 60.0)]
+            fast_alts = [s for s in other_slots if s in self._slot_latency_ms and self._slot_latency_ms[s] <= max(150.0, fastest + 60.0)]
+            if len(fast_alts) < min(2, len(other_slots)):
+                sorted_usable = sorted(other_slots, key=lambda s: self._slot_latency_ms.get(s, 9999.0))
+                fast_alts = [s for s in sorted_usable[:min(3, len(sorted_usable))] if self._slot_latency_ms.get(s, 200.0) <= 300.0] or sorted_usable
             pool = fast_alts or sorted(other_slots, key=lambda s: self._slot_latency_ms.get(s, 9999.0))
         else:
             pool = other_slots
-        idx = sum(ord(c) for c in wallet_address.lower()) % len(pool)
-        alt_slot = pool[idx]
+        min_load = min(self._slot_inflight.get(s, 0) for s in pool)
+        least_loaded = [s for s in pool if self._slot_inflight.get(s, 0) == min_load]
+        idx = sum(ord(c) for c in wallet_address.lower()) % len(least_loaded)
+        alt_slot = least_loaded[idx]
         hcl = self._hedge_clients.get(alt_slot)
         if hcl is None or hcl.is_closed:
             kwargs: dict[str, Any] = {
@@ -1534,7 +1551,7 @@ class OpenSeaClient:
             return ("fallback_retry", last_err or RuntimeError("Empty OpenSea GraphQL response"), 0.0)
         except (asyncio.TimeoutError, httpx.TimeoutException) as to_err:
             _set_trace(0, "Timeout")
-            return ("timeout_retry", RuntimeError(f"OpenSea timeout ({type(to_err).__name__})"), _compute_err_delay())
+            return ("timeout_retry", RuntimeError(f"OpenSea timeout ({type(to_err).__name__})"), 0.015)
         except (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout) as px_err:
             _set_trace(0, type(px_err).__name__)
             if has_proxy:
@@ -1640,6 +1657,9 @@ class OpenSeaClient:
                 if status_tag == "timeout_retry" or err_code == "Timeout":
                     counters["timeouts"] += 1
                     counters["errs"] += 1
+                    self._ip_timeout_cooloff[used_slot] = max(
+                        self._ip_timeout_cooloff.get(used_slot, 0.0), time.time() + 1.0
+                    )
                 elif status_tag == "retry" and http_code >= 500:
                     counters["errs"] += 1
                 if err_code in (
@@ -1785,18 +1805,22 @@ class OpenSeaClient:
                 trace["_delay"] = delay_r
                 return _record_trace(att, status_r, payload_r, trace, ip_lbl, used_slot, use_alt_ip)
             else:
-                status_g, payload_g, delay_g = await self._query_gql_mint_action_once(
-                    cur_client,
-                    stage,
-                    variables,
-                    headers,
-                    att,
-                    has_proxy=has_proxy,
-                    req_timeout=gql_req_timeout,
-                    trace=trace,
-                    attempt_429_idx=c429_idx,
-                    attempt_err_idx=cerr_idx,
-                )
+                self._slot_inflight[used_slot] = self._slot_inflight.get(used_slot, 0) + 1
+                try:
+                    status_g, payload_g, delay_g = await self._query_gql_mint_action_once(
+                        cur_client,
+                        stage,
+                        variables,
+                        headers,
+                        att,
+                        has_proxy=has_proxy,
+                        req_timeout=gql_req_timeout,
+                        trace=trace,
+                        attempt_429_idx=c429_idx,
+                        attempt_err_idx=cerr_idx,
+                    )
+                finally:
+                    self._slot_inflight[used_slot] = max(0, self._slot_inflight.get(used_slot, 1) - 1)
                 trace["_delay"] = delay_g
                 return _record_trace(att, status_g, payload_g, trace, ip_lbl, used_slot, use_alt_ip)
 
@@ -1830,9 +1854,11 @@ class OpenSeaClient:
             if trigger_emergency_rest:
                 counters["emergency_rest_used"] = True
 
-            # Max 1 hedge per wallet after >=240ms onto a DIFFERENT healthy uncooled IP; disabled if 429 breaker tripped.
+            hedge_budget_ok = (self._mint_max_hedges is None) or (self._mint_hedges_used < self._mint_max_hedges)
+            # Max 1 hedge per wallet onto a DIFFERENT healthy uncooled IP; capped globally & disabled on first 429.
             can_hedge_now = (
                 enable_hedging
+                and hedge_budget_ok
                 and (not wallet_hedged)
                 and (not self._mint_429_tripped)
                 and (attempts_dispatched + 2 <= attempts)
@@ -1853,16 +1879,18 @@ class OpenSeaClient:
                     status, payload, delay, used_alt_res, res_slot_used = task1.result()
                     attempt += 1
                 else:
-                    # Check dynamically after hedge_wait_s: if 429 circuit breaker tripped meanwhile, DO NOT hedge!
+                    # Check dynamically after hedge_wait_s: respect 429 breaker AND per-mint hedge cap!
                     other_free = [
                         s for s in self._active_ip_slots()
                         if s != res_slot_used and s not in self._slot_failed and not self._slot_is_cooled(s)
                     ]
-                    if self._mint_429_tripped or not other_free or (attempts_dispatched + 1 > attempts):
+                    hedge_still_ok = (self._mint_max_hedges is None) or (self._mint_hedges_used < self._mint_max_hedges)
+                    if self._mint_429_tripped or (not hedge_still_ok) or (not other_free) or (attempts_dispatched + 1 > attempts):
                         status, payload, delay, used_alt_res, res_slot_used = await task1
                         attempt += 1
                     else:
                         wallet_hedged = True
+                        self._mint_hedges_used += 1
                         counters["hedged"] = True
                         attempts_dispatched += 1
                         task2 = asyncio.create_task(
@@ -1880,9 +1908,11 @@ class OpenSeaClient:
                                 _attach_stats(res[1])
                                 return res[1]
                             first_res = res
-                        # Wait briefly (max 50ms) for the second task if it succeeds with "ok"
+                        # If task1 timed out/retried while backup task2 is already in flight, give task2 up to 350ms to win
                         if p2:
-                            d3, p3 = await asyncio.wait(p2, timeout=0.050)
+                            first_status = first_res[0] if first_res else ""
+                            p2_wait = 0.050 if first_status in ("fatal", "fatal_elig", "decrement") else 0.350
+                            d3, p3 = await asyncio.wait(p2, timeout=p2_wait)
                             for t in d3:
                                 r_item = t.result()
                                 if isinstance(r_item, tuple) and r_item[0] == "ok":
