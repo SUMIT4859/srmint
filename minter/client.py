@@ -25,6 +25,7 @@ from .constants import (
     OPENSEA_SEADROP_ADDRESS,
     SITE_URL,
     SIWE_STATEMENT,
+    get_chain_info,
 )
 from .wallet import WalletAccount
 
@@ -249,39 +250,49 @@ class WalletEligibility:
 
 
 _eth_usd_cache = {"price": 2500.0, "timestamp": 0.0}
+_native_usd_caches: dict[str, dict[str, float]] = {}
 
 
-async def get_eth_usd_rate() -> float:
-    """Fetch current ETH/USD rate with 5-minute caching and resilient fallbacks."""
+async def get_eth_usd_rate(symbol: str = "ETH") -> float:
+    """Fetch current native token USD rate (ETH, BNB, POL, etc.) with 5-minute caching."""
+    sym = (symbol or "ETH").strip().upper()
     now = time.time()
-    if now - _eth_usd_cache["timestamp"] < 300.0:
-        return _eth_usd_cache["price"]
+    if sym == "ETH":
+        cache = _eth_usd_cache
+    else:
+        defaults = {"BNB": 600.0, "POL": 0.5, "MATIC": 0.5, "HYPE": 25.0, "LAVA": 0.5}
+        cache = _native_usd_caches.setdefault(sym, {"price": defaults.get(sym, 2500.0), "timestamp": 0.0})
+
+    if now - cache["timestamp"] < 300.0 and cache["timestamp"] > 0:
+        return cache["price"]
 
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.get("https://api.binance.com/api/v3/ticker/price?symbol=ETHUSDT")
+            resp = await client.get(f"https://api.binance.com/api/v3/ticker/price?symbol={sym}USDT")
             if resp.status_code == 200:
                 p = float(resp.json().get("price", 0))
                 if p > 0:
-                    _eth_usd_cache["price"] = p
-                    _eth_usd_cache["timestamp"] = now
+                    cache["price"] = p
+                    cache["timestamp"] = now
                     return p
     except Exception:
         pass
 
-    try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.get("https://api.coingecko.com/api/v3/simple/price?ids=ethereum&vs_currencies=usd")
-            if resp.status_code == 200:
-                p = float(resp.json().get("ethereum", {}).get("usd", 0))
-                if p > 0:
-                    _eth_usd_cache["price"] = p
-                    _eth_usd_cache["timestamp"] = now
-                    return p
-    except Exception:
-        pass
+    cg_id = {"ETH": "ethereum", "BNB": "binancecoin", "POL": "polygon-ecosystem-token"}.get(sym)
+    if cg_id:
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                resp = await client.get(f"https://api.coingecko.com/api/v3/simple/price?ids={cg_id}&vs_currencies=usd")
+                if resp.status_code == 200:
+                    p = float(resp.json().get(cg_id, {}).get("usd", 0))
+                    if p > 0:
+                        cache["price"] = p
+                        cache["timestamp"] = now
+                        return p
+        except Exception:
+            pass
 
-    return _eth_usd_cache["price"]
+    return cache["price"]
 
 
 class OpenSeaClient:
@@ -1042,7 +1053,7 @@ class OpenSeaClient:
         """Resolve a contract address to an OpenSea collection slug."""
         client = await self.get_client()
         headers = self._get_headers()
-        chains_to_try = ["ROBINHOOD", "INK", "SONEIUM", "ELYSIUM", "BASE", "ARBITRUM", "ETHEREUM", "POLYGON", "OPTIMISM", "ZORA"]
+        chains_to_try = ["ROBINHOOD", "INK", "SONEIUM", "ELYSIUM", "BSC", "BASE", "ARBITRUM", "ETHEREUM", "POLYGON", "OPTIMISM", "ZORA"]
         checksummed = to_checksum_address(contract_address)
 
         for chain in chains_to_try:
@@ -1095,6 +1106,7 @@ class OpenSeaClient:
         st_time_str = datetime.fromtimestamp(start_time, tz=timezone.utc).isoformat() if start_time else ""
         end_time_str = datetime.fromtimestamp(end_time, tz=timezone.utc).isoformat() if end_time else ""
 
+        chain_meta = get_chain_info(chain_id)
         stage = DropStage(
             uuid="onchain_public_drop",
             label="Public Sale",
@@ -1106,7 +1118,7 @@ class OpenSeaClient:
             end_timestamp=end_time or 2147483647,
             max_per_wallet=max_per_wallet or 1,
             price_wei=mint_price_wei,
-            price_symbol="HYPE" if chain_id == 99901 else "ETH",
+            price_symbol=chain_meta.get("symbol", "ETH"),
             price_unit=mint_price_wei / 1e18,
         )
 
@@ -1115,7 +1127,15 @@ class OpenSeaClient:
             slug=contract_address.lower(),
             contract_address=checksummed,
             image_url="",
-            chain_identifier="robinhood" if chain_id == 4663 else ("ink" if chain_id == 57073 else ("soneium" if chain_id == 1868 else ("elysium" if chain_id == 99901 else ("ethereum" if chain_id == 1 else "evm")))),
+            chain_identifier=(
+                "robinhood" if chain_id == 4663
+                else "ink" if chain_id == 57073
+                else "soneium" if chain_id == 1868
+                else "elysium" if chain_id == 99901
+                else "bsc" if chain_id == 56
+                else "ethereum" if chain_id == 1
+                else "evm"
+            ),
             chain_id=chain_id,
             total_supply=0,
             max_supply=0,
@@ -1158,8 +1178,13 @@ class OpenSeaClient:
             raise ValueError(f"Collection '{slug}' not found or does not have a SeaDrop.")
 
         chain_info = coll_data.get("chain", {})
-        chain_id = int(chain_info.get("networkId", 1))
         chain_ident = chain_info.get("identifier", "ethereum")
+        raw_net_id = chain_info.get("networkId")
+        if raw_net_id is not None:
+            chain_id = int(raw_net_id)
+        else:
+            ident_low = str(chain_ident or "").lower()
+            chain_id = 56 if ident_low in ("bsc", "bnb", "binance", "bsc_mainnet") else 1
 
         stages: list[DropStage] = []
         for st in drop_data.get("stages", []):
@@ -2341,13 +2366,14 @@ class OpenSeaClient:
                 minter_qty_minted = int(d.get("minterQuantityMinted") or 0)
 
                 # Build fallback price mapping per stage uuid or index
+                chain_sym = get_chain_info(getattr(collection, "chain_id", 1)).get("symbol", "ETH")
                 top_stage_prices: dict[str, tuple[float, str, int]] = {}
                 for st in stages_list:
                     u = st.get("uuid", "")
                     el_p = (st.get("eligiblePrice") or {}).get("token") or {}
                     if el_p.get("unit") is not None:
                         unit = float(el_p.get("unit") or 0.0)
-                        sym = el_p.get("symbol") or "ETH"
+                        sym = el_p.get("symbol") or chain_sym
                         wei = int(round(unit * 1e18))
                         top_stage_prices[u] = (unit, sym, wei)
 
@@ -2377,7 +2403,7 @@ class OpenSeaClient:
                         u = st_info.get("dropStageUuid", "")
                         matching_stage = next((s for s in collection.stages if s.uuid == u), None)
                         fb_unit = matching_stage.price_unit if matching_stage else 0.0
-                        fb_sym = matching_stage.price_symbol if matching_stage else "ETH"
+                        fb_sym = matching_stage.price_symbol if matching_stage else chain_sym
                         fb_wei = matching_stage.price_wei if matching_stage else 0
                         if u in top_stage_prices:
                             fb_unit, fb_sym, fb_wei = top_stage_prices[u]
@@ -2398,7 +2424,7 @@ class OpenSeaClient:
                                     is_eligible=False,
                                     price_wei=0,
                                     price_unit=0.0,
-                                    price_symbol="ETH",
+                                    price_symbol=chain_sym,
                                     reason=f"Already minted maximum allocation ({w_qty_minted}/{max_total_int})",
                                     max_mintable=0,
                                 )
@@ -2407,7 +2433,7 @@ class OpenSeaClient:
                             p_tok = (st_info.get("price") or {}).get("token") or {}
                             if p_tok.get("unit") is not None:
                                 p_unit = float(p_tok.get("unit") or 0.0)
-                                p_sym = p_tok.get("symbol") or "ETH"
+                                p_sym = p_tok.get("symbol") or chain_sym
                                 p_wei = int(round(p_unit * 1e18))
                             else:
                                 p_unit, p_sym, p_wei = fb_unit, fb_sym, fb_wei
@@ -2424,7 +2450,7 @@ class OpenSeaClient:
                                 is_eligible=False,
                                 price_wei=0,
                                 price_unit=0.0,
-                                price_symbol="ETH",
+                                price_symbol=chain_sym,
                                 reason="Not on Allowlist",
                                 max_mintable=0,
                             )
@@ -2435,7 +2461,7 @@ class OpenSeaClient:
                                 is_eligible=False,
                                 price_wei=0,
                                 price_unit=0.0,
-                                price_symbol="ETH",
+                                price_symbol=chain_sym,
                                 reason="Not on Allowlist",
                             )
 
@@ -2452,7 +2478,7 @@ class OpenSeaClient:
                         el_minter = (st.get("eligibleMinterAddress") or "").lower()
                         matching_stage = next((s for s in collection.stages if s.uuid == u), None)
                         fb_unit = matching_stage.price_unit if matching_stage else 0.0
-                        fb_sym = matching_stage.price_symbol if matching_stage else "ETH"
+                        fb_sym = matching_stage.price_symbol if matching_stage else chain_sym
                         fb_wei = matching_stage.price_wei if matching_stage else 0
                         top_max = st.get("eligibleMaxTotalMintableByWallet") or st.get("maxTotalMintableByWallet") or (matching_stage.max_per_wallet if matching_stage else 1)
                         top_max_int = int(top_max or 1)
@@ -2464,7 +2490,7 @@ class OpenSeaClient:
                                     is_eligible=False,
                                     price_wei=0,
                                     price_unit=0.0,
-                                    price_symbol="ETH",
+                                    price_symbol=chain_sym,
                                     reason=f"Already minted maximum allocation ({on_chain_balance}/{top_max_int})",
                                     max_mintable=0,
                                 )
@@ -2473,7 +2499,7 @@ class OpenSeaClient:
                             el_p = (st.get("eligiblePrice") or {}).get("token") or {}
                             if el_p.get("unit") is not None:
                                 p_unit = float(el_p.get("unit") or 0.0)
-                                p_sym = el_p.get("symbol") or "ETH"
+                                p_sym = el_p.get("symbol") or chain_sym
                                 p_wei = int(round(p_unit * 1e18))
                             else:
                                 p_unit, p_sym, p_wei = fb_unit, fb_sym, fb_wei
@@ -2491,7 +2517,7 @@ class OpenSeaClient:
                                     is_eligible=False,
                                     price_wei=0,
                                     price_unit=0.0,
-                                    price_symbol="ETH",
+                                    price_symbol=chain_sym,
                                     reason=f"Already minted maximum allocation ({on_chain_balance}/{top_max_int})",
                                     max_mintable=0,
                                 )
@@ -2500,7 +2526,7 @@ class OpenSeaClient:
                             el_p = (st.get("eligiblePrice") or {}).get("token") or {}
                             if el_p.get("unit") is not None:
                                 p_unit = float(el_p.get("unit") or 0.0)
-                                p_sym = el_p.get("symbol") or "ETH"
+                                p_sym = el_p.get("symbol") or chain_sym
                                 p_wei = int(round(p_unit * 1e18))
                             else:
                                 p_unit, p_sym, p_wei = fb_unit, fb_sym, fb_wei
@@ -2518,6 +2544,7 @@ class OpenSeaClient:
                 last_err_reason = f"Check Failed ({type(ex).__name__})"
                 break
 
+        fallback_sym = get_chain_info(getattr(collection, "chain_id", 1)).get("symbol", "ETH")
         if query_succeeded:
             # Fill any remaining stages cleanly as not eligible and cache result
             for st in collection.stages:
@@ -2526,7 +2553,7 @@ class OpenSeaClient:
                         is_eligible=False,
                         price_wei=0,
                         price_unit=0.0,
-                        price_symbol="ETH",
+                        price_symbol=fallback_sym,
                         reason="Not on Allowlist",
                     )
             self._wallet_stage_elig_cache[cache_key] = results
@@ -2538,7 +2565,7 @@ class OpenSeaClient:
                         is_eligible=False,
                         price_wei=0,
                         price_unit=0.0,
-                        price_symbol="ETH",
+                        price_symbol=fallback_sym,
                         reason=last_err_reason,
                     )
 
@@ -2603,7 +2630,7 @@ class OpenSeaClient:
                         is_eligible=True,
                         price_wei=p_wei,
                         price_unit=p_unit,
-                        price_symbol="ETH",
+                        price_symbol=get_chain_info(getattr(collection, "chain_id", 1)).get("symbol", "ETH"),
                         reason="Eligible (Calldata Ready)",
                     )
                     all_eligs[stage.uuid] = el
@@ -2615,7 +2642,7 @@ class OpenSeaClient:
                         is_eligible=False,
                         price_wei=0,
                         price_unit=0.0,
-                        price_symbol="ETH",
+                        price_symbol=get_chain_info(getattr(collection, "chain_id", 1)).get("symbol", "ETH"),
                         reason="Not on Allowlist",
                     )
                     all_eligs[stage.uuid] = el
@@ -2625,7 +2652,7 @@ class OpenSeaClient:
             is_eligible=False,
             price_wei=0,
             price_unit=0.0,
-            price_symbol="ETH",
+            price_symbol=get_chain_info(getattr(collection, "chain_id", 1)).get("symbol", "ETH"),
             reason="Not on Allowlist",
         )
 

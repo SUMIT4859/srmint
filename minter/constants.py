@@ -137,6 +137,19 @@ CHAINS = {
         "fallback_rpc": "https://rpc.elysiumchain.us",
         "fee_recipient": OPENSEA_FEE_RECIPIENT,
     },
+    56: {
+        "name": "BNB Smart Chain",
+        "symbol": "BNB",
+        "explorer": "https://bscscan.com",
+        "default_rpc": "https://bsc-dataseed.binance.org",
+        "fallback_rpc": "https://bsc-rpc.publicnode.com",
+        "extra_rpcs": [
+            "https://bsc-dataseed1.defibit.io",
+            "https://bsc-dataseed1.ninicoin.io",
+            "https://bsc.drpc.org",
+        ],
+        "fee_recipient": OPENSEA_FEE_RECIPIENT,
+    },
 }
 
 def get_chain_info(chain_id: int) -> dict:

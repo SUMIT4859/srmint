@@ -90,6 +90,8 @@ class AppConfig:
     soneium_fallback_rpc_url: str = "https://rpc.nodeflare.app/soneium/public"
     elysium_rpc_url: str = "https://rpc.elysium.kinetiq.xyz"
     elysium_fallback_rpc_url: str = "https://rpc-live.elysp.com"
+    bnb_rpc_url: str = "https://bsc-dataseed.binance.org"
+    bnb_fallback_rpc_url: str = "https://bsc-rpc.publicnode.com"
     gas_limit: int = 250000
     fee_multiplier: float = 3.0
     scheduled_fee_multiplier: float = 4.0
@@ -108,6 +110,8 @@ class AppConfig:
 
     def get_rpc_for_chain(self, chain_id: int) -> tuple[str, str]:
         """Return (primary_rpc, fallback_rpc) for the specified chain ID."""
+        if chain_id == 56:
+            return (self.bnb_rpc_url, self.bnb_fallback_rpc_url)
         if chain_id == 99901:
             return (self.elysium_rpc_url, self.elysium_fallback_rpc_url)
         if chain_id == 1868:
@@ -194,6 +198,8 @@ class AppConfig:
         cfg.soneium_fallback_rpc_url = os.getenv("SONEIUM_FALLBACK_RPC_URL", cfg.soneium_fallback_rpc_url)
         cfg.elysium_rpc_url = os.getenv("ELYSIUM_RPC_URL", cfg.elysium_rpc_url)
         cfg.elysium_fallback_rpc_url = os.getenv("ELYSIUM_FALLBACK_RPC_URL", cfg.elysium_fallback_rpc_url)
+        cfg.bnb_rpc_url = (os.getenv("BNB_RPC_URL", os.getenv("BSC_RPC_URL", cfg.bnb_rpc_url)) or "").strip()
+        cfg.bnb_fallback_rpc_url = (os.getenv("BNB_FALLBACK_RPC_URL", os.getenv("BSC_FALLBACK_RPC_URL", cfg.bnb_fallback_rpc_url)) or "").strip()
 
         if os.getenv("GAS_LIMIT"):
             try:
@@ -261,6 +267,8 @@ class AppConfig:
             "soneium_fallback_rpc_url": self.soneium_fallback_rpc_url,
             "elysium_rpc_url": self.elysium_rpc_url,
             "elysium_fallback_rpc_url": self.elysium_fallback_rpc_url,
+            "bnb_rpc_url": self.bnb_rpc_url,
+            "bnb_fallback_rpc_url": self.bnb_fallback_rpc_url,
             "gas_limit": self.gas_limit,
             "fee_multiplier": self.fee_multiplier,
             "scheduled_fee_multiplier": self.scheduled_fee_multiplier,

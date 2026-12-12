@@ -13,6 +13,8 @@
   "soneium_fallback_rpc_url": "https://rpc.nodeflare.app/soneium/public",
   "elysium_rpc_url": "https://rpc.elysium.kinetiq.xyz",
   "elysium_fallback_rpc_url": "https://rpc-live.elysp.com",
+  "bnb_rpc_url": "https://bsc-dataseed.binance.org",
+  "bnb_fallback_rpc_url": "https://bsc-rpc.publicnode.com",
   "gas_limit": 250000,
   "fee_multiplier": 3.0,
   "scheduled_fee_multiplier": 4.0,

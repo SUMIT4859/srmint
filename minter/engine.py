@@ -295,10 +295,18 @@ class MintEngine:
             else:
                 max_fee = gas_res.max_fee_per_gas
 
+            native_sym = get_chain_info(chain_id).get("symbol", "ETH")
             if custom_gas_usd > 0:
+                if hasattr(active_chain, "get_native_price_usd"):
+                    try:
+                        native_usd = await active_chain.get_native_price_usd(native_sym)
+                    except Exception:
+                        native_usd = 2500.0
+                else:
+                    native_usd = 2500.0
                 estimated_gas_cost = min(
                     self.config.gas_limit * max_fee,
-                    max(int(0.0005 * 1e18), int((custom_gas_usd / 2500.0) * 1e18)),
+                    max(int(0.0005 * 1e18), int((custom_gas_usd / max(1.0, native_usd)) * 1e18)),
                 )
             else:
                 estimated_gas_cost = min(self.config.gas_limit * max_fee, int(0.0005 * 1e18))
@@ -312,15 +320,15 @@ class MintEngine:
                 if mint_cost == 0:
                     if bal == 0:
                         await notify(
-                            f"💡 Note: {res.wallet.short_address} has 0.0000 ETH.\n"
+                            f"💡 Note: {res.wallet.short_address} has 0.0000 {native_sym}.\n"
                             f"A few cents (~$0.02) of native token is needed for network transaction gas."
                         )
                 elif bal < total_required:
                     bal_eth = bal / 1e18
                     cost_eth = total_required / 1e18
                     await notify(
-                        f"⚠️ Notice: {res.wallet.short_address} balance is {bal_eth:.5f} ETH "
-                        f"(mint total ~{cost_eth:.5f} ETH for {w_qty} NFT(s))."
+                        f"⚠️ Notice: {res.wallet.short_address} balance is {bal_eth:.5f} {native_sym} "
+                        f"(mint total ~{cost_eth:.5f} {native_sym} for {w_qty} NFT(s))."
                     )
 
             # 3. Scheduled countdown wait with live updates
@@ -471,7 +479,7 @@ class MintEngine:
                                 if expected_price_wei == 0 and effective_public_price > 0:
                                     for res in results:
                                         res.status = "CANCELLED_PAID_ON_FREE"
-                                        res.error_message = f"On-chain public price is {effective_public_price / 1e18:.6f} ETH on Free stage"
+                                        res.error_message = f"On-chain public price is {effective_public_price / 1e18:.6f} {native_sym} on Free stage"
                                     await notify(f"🚨 <b>PRICE GUARD ABORT:</b> {results[0].error_message}")
                                     return results
                                 if expected_price_wei is not None and effective_public_price > (expected_price_wei + 1000):
@@ -678,8 +686,8 @@ class MintEngine:
                     # Ethereum L1 (12s blocks): small 30ms lead beats T-0 in mempool without landing in a T-1s block
                     lead_seconds = min(cfg_lead, 0.030)
                 else:
-                    # Fast L2s (Robinhood, Ink, Soneium, Elysium ~10-50ms confirmation):
-                    # Firing 30ms early lands in T-1s block and reverts with NotActive (0x13da22f2).
+                    # Fast L2s & BSC (Robinhood, Ink, Soneium, Elysium, BNB Chain):
+                    # Firing 30ms early lands in T-1 block and reverts with NotActive (0x13da22f2).
                     lead_seconds = 0.0
                 target_broadcast_time = target_start_ts - lead_seconds
 
@@ -1199,7 +1207,7 @@ class MintEngine:
                 # Safety Net: Price Guard checks per-wallet
                 if expected_price_wei == 0 and act.value > 0:
                     r.status = "CANCELLED_PAID_ON_FREE"
-                    r.error_message = f"Calldata required {act.value / 1e18:.6f} ETH on Free stage"
+                    r.error_message = f"Calldata required {act.value / 1e18:.6f} {native_sym} on Free stage"
                     return
                 if expected_price_wei is not None and act.value > (expected_price_wei * actual_qty):
                     r.status = "CANCELLED_PRICE_EXCEEDED"

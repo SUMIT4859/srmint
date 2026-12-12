@@ -47,6 +47,7 @@ class ChainClient:
         self._client: httpx.AsyncClient | None = None
         self._chain_id: int | None = None
         self._eth_price_cache: tuple[float, float] = (0.0, 0.0)  # (price_usd, cached_at_timestamp)
+        self._native_price_cache: dict[str, tuple[float, float]] = {}
         self._rpc_latency_ms: dict[str, float] = {}
         self._rpc_cooloff: dict[str, float] = {}
         self._rr_counter: int = 0
@@ -386,6 +387,41 @@ class ChainClient:
         # Safe fallback so gas calculation NEVER breaks or delays
         return 2600.0
 
+    async def get_native_price_usd(self, symbol: str = "ETH") -> float:
+        """Fetch live native token USD spot price (ETH, BNB, POL, etc.) with 60s caching."""
+        sym = (symbol or "ETH").strip().upper()
+        if sym == "ETH":
+            return await self.get_eth_price_usd()
+
+        now = time.time()
+        cached_entry = self._native_price_cache.get(sym)
+        if cached_entry and cached_entry[0] > 0 and (now - cached_entry[1]) < 60.0:
+            return cached_entry[0]
+
+        try:
+            client = await self.get_client()
+            resp = await client.get(f"https://api.coinbase.com/v2/prices/{sym}-USD/spot", timeout=2.0)
+            if resp.status_code == 200:
+                price = float(resp.json().get("data", {}).get("amount", 0))
+                if price > 0:
+                    self._native_price_cache[sym] = (price, now)
+                    return price
+        except Exception:
+            pass
+
+        try:
+            client = await self.get_client()
+            resp = await client.get(f"https://api.binance.com/api/v3/ticker/price?symbol={sym}USDT", timeout=2.0)
+            if resp.status_code == 200:
+                price = float(resp.json().get("price", 0))
+                if price > 0:
+                    self._native_price_cache[sym] = (price, now)
+                    return price
+        except Exception:
+            pass
+
+        return {"BNB": 600.0, "POL": 0.5, "MATIC": 0.5, "HYPE": 25.0, "LAVA": 0.5}.get(sym, 2600.0)
+
     async def get_gas_fees(
         self,
         fee_multiplier: float = 1.25,
@@ -441,7 +477,12 @@ class ChainClient:
 
         # Custom Dollar Gas War Mode ($): Calculate aggressive priority fee within user's exact $ budget
         if custom_gas_usd > 0:
-            eth_price = await self.get_eth_price_usd()
+            from .constants import get_chain_info
+            native_sym = get_chain_info(chain_id).get("symbol", "ETH")
+            if native_sym == "ETH" or "get_eth_price_usd" in self.__dict__:
+                eth_price = await self.get_eth_price_usd()
+            else:
+                eth_price = await self.get_native_price_usd(native_sym)
             est_gas = 150_000
             total_budget_wei = int((custom_gas_usd / eth_price) * 1e18)
             target_max_fee = max(total_budget_wei // est_gas, int(base_fee * 1.25))
@@ -453,6 +494,14 @@ class ChainClient:
                 else:
                     max_priority = max(500_000_000, rpc_priority)
                     target_max_fee = headroom + max_priority
+            elif chain_id == 56:
+                min_bsc_floor = 50_000_000  # 0.05 Gwei BSC validator minimum floor
+                headroom = int(base_fee * 2.0)
+                if target_max_fee > headroom:
+                    max_priority = max(min_bsc_floor, target_max_fee - headroom)
+                else:
+                    max_priority = max(min_bsc_floor, rpc_priority)
+                target_max_fee = max(target_max_fee, headroom + max_priority)
             else:
                 headroom = int(base_fee * 2.0)
                 if target_max_fee > headroom:
@@ -468,7 +517,24 @@ class ChainClient:
             )
 
         effective_mult = fee_multiplier
-        if fast_mode:
+        if chain_id == 56:
+            # BNB Smart Chain (BSC): protocol baseFeePerGas is 0, validators enforce >=0.05 Gwei floor
+            rpc_gas_price = 0
+            if rpc_priority <= 0:
+                try:
+                    gp_hex = await self.rpc_request("eth_gasPrice", [])
+                    if isinstance(gp_hex, str) and gp_hex:
+                        rpc_gas_price = int(gp_hex, 16)
+                except Exception:
+                    rpc_gas_price = 0
+            bsc_base_tip = max(50_000_000, rpc_priority, rpc_gas_price, priority_fee_wei)
+            if fast_mode:
+                effective_mult = max(fee_multiplier, 3.0)
+                raw_fast_tip = max(100_000_000, int(bsc_base_tip * effective_mult))
+                max_priority = min(raw_fast_tip, max(bsc_base_tip, 10_000_000_000))
+            else:
+                max_priority = max(50_000_000, int(bsc_base_tip * max(1.0, effective_mult)))
+        elif fast_mode:
             if chain_id == 1:
                 effective_mult = max(fee_multiplier, 2.5)
                 max_priority = max(2_000_000_000, rpc_priority * 3, priority_fee_wei)

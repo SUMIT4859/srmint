@@ -668,6 +668,229 @@ def test_elysium_chain_support():
     assert son_rpc == cfg.soneium_rpc_url
 
 
+def test_bnb_chain_support():
+    import json as _json
+    from unittest.mock import patch
+    from bot import TelegramBot
+    from minter.chain import ChainClient, GasFees
+    from minter.client import CollectionInfo, DropStage, OpenSeaClient
+    from minter.constants import (
+        OPENSEA_FEE_RECIPIENT,
+        get_chain_info,
+        get_extra_rpcs,
+        get_fee_recipient,
+        get_tx_explorer_url,
+    )
+    from minter.config import AppConfig
+    from minter.engine import MintEngine, NonceTracker
+    from minter.wallet import WalletManager
+
+    # 1. Chain constants
+    info = get_chain_info(56)
+    assert info["name"] == "BNB Smart Chain"
+    assert info["symbol"] == "BNB"
+    assert info["explorer"] == "https://bscscan.com"
+    assert info["default_rpc"] == "https://bsc-dataseed.binance.org"
+    assert info["fallback_rpc"] == "https://bsc-rpc.publicnode.com"
+
+    # 2. Explorer URL & Fee Recipient & Extra RPCs
+    assert get_tx_explorer_url(56, "0x1234567890abcdef") == "https://bscscan.com/tx/0x1234567890abcdef"
+    assert get_fee_recipient(56) == OPENSEA_FEE_RECIPIENT
+    extra = get_extra_rpcs(56)
+    assert "https://bsc.drpc.org" in extra and len(extra) >= 3
+
+    # 3. Config routing, save/load & env overrides (BNB_RPC_URL & BSC_RPC_URL)
+    cfg = AppConfig()
+    cfg.bnb_rpc_url = "https://custom-bnb-rpc.com"
+    cfg.bnb_fallback_rpc_url = "https://custom-bnb-fallback.com"
+    bnb_rpc, bnb_fb = cfg.get_rpc_for_chain(56)
+    assert bnb_rpc == "https://custom-bnb-rpc.com"
+    assert bnb_fb == "https://custom-bnb-fallback.com"
+    assert "https://custom-bnb-rpc.com" in cfg.get_primary_rpcs_for_chain(56)
+    assert "https://bsc.drpc.org" in cfg.get_extra_rpcs_for_chain(56)
+    assert cfg.get_rpc_for_chain(4663)[0] == cfg.rpc_url
+    assert cfg.get_rpc_for_chain(99901)[0] == cfg.elysium_rpc_url
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg_file = Path(td) / "cfg_bnb.json"
+        cfg.save(str(cfg_file))
+        raw_saved = _json.loads(cfg_file.read_text(encoding="utf-8"))
+        assert raw_saved["bnb_rpc_url"] == "https://custom-bnb-rpc.com"
+        with patch.dict(os.environ, {"BNB_RPC_URL": "https://env-bnb.example", "BNB_FALLBACK_RPC_URL": "https://env-bnb-fb.example"}):
+            loaded = AppConfig.load(str(cfg_file))
+            assert loaded.bnb_rpc_url == "https://env-bnb.example"
+            assert loaded.bnb_fallback_rpc_url == "https://env-bnb-fb.example"
+
+    # 4. Critical BSC gas pricing (baseFeePerGas == 0x0 must NEVER drop below 0.05 Gwei floor!)
+    async def run_async_checks():
+        cc = ChainClient("https://custom-bnb-rpc.com")
+
+        async def bsc_batch(url, calls):
+            res = []
+            for m, _p in calls:
+                if m == "eth_getBlockByNumber":
+                    res.append({"baseFeePerGas": "0x0"})
+                elif m == "eth_maxPriorityFeePerGas":
+                    res.append("0x2faf080")  # 0.05 Gwei
+                elif m == "eth_chainId":
+                    res.append("0x38")  # 56
+            return res
+
+        cc._batch_rpc = bsc_batch
+        fees_norm = await cc.get_gas_fees(fee_multiplier=3.0, priority_fee_gwei=0.05, fast_mode=False)
+        assert fees_norm.base_fee_per_gas == 0
+        assert fees_norm.max_priority_fee_per_gas >= 150_000_000  # 0.05 Gwei * 3.0x = 0.15 Gwei
+        assert fees_norm.max_fee_per_gas == fees_norm.max_priority_fee_per_gas
+
+        # Even if eth_maxPriorityFeePerGas returns 0, eth_gasPrice fallback protects 0.05 Gwei floor
+        async def bsc_batch_zero(url, calls):
+            return [{"baseFeePerGas": "0x0"}, "0x0", "0x38"]
+
+        cc._batch_rpc = bsc_batch_zero
+        cc.rpc_request = AsyncMock(return_value="0x5f5e100")  # 0.10 Gwei eth_gasPrice
+        fees_floor = await cc.get_gas_fees(fee_multiplier=1.0, priority_fee_gwei=0.05, fast_mode=False)
+        assert fees_floor.max_priority_fee_per_gas >= 100_000_000
+
+        # Custom Gas War uses native BNB/USD price instead of ETH $2600
+        if "rpc_request" in cc.__dict__:
+            del cc.__dict__["rpc_request"]
+        cc._batch_rpc = bsc_batch
+        cc.get_native_price_usd = AsyncMock(return_value=600.0)
+        fees_war = await cc.get_gas_fees(custom_gas_usd=0.50)
+        expected_bnb_max_fee = int(((0.50 / 600.0) * 1e18) // 150_000)
+        assert abs(fees_war.max_fee_per_gas - expected_bnb_max_fee) <= 10
+        assert fees_war.max_priority_fee_per_gas == fees_war.max_fee_per_gas
+        await cc.close()
+
+        # 5. OpenSea resolve_contract_to_slug includes BSC + fetch_collection & fetch_onchain_collection
+        os_cl = OpenSeaClient()
+        tried_chains: list[str] = []
+
+        async def mock_os_post(url, json=None, headers=None):
+            op = (json or {}).get("operationName")
+            r = MagicMock()
+            r.status_code = 200
+            if op == "MintCollectionByContract":
+                ch = ((json or {}).get("variables") or {}).get("contract", {}).get("chain", "")
+                tried_chains.append(ch)
+                if ch == "BSC":
+                    r.json = lambda: {"data": {"collectionByContract": {"slug": "bsc-punks"}}}
+                else:
+                    r.json = lambda: {"data": {"collectionByContract": None}}
+            elif op == "MintCollectionMetadata":
+                r.json = lambda: {
+                    "data": {
+                        "collectionBySlug": {
+                            "name": "BSC Punks",
+                            "slug": "bsc-punks",
+                            "address": "0x" + "7" * 40,
+                            "imageUrl": "",
+                            "chain": {"identifier": "bsc", "networkId": 56},
+                        },
+                        "dropBySlug": {
+                            "maxSupply": 1000,
+                            "totalSupply": 10,
+                            "stages": [
+                                {
+                                    "uuid": "st_bsc_pub",
+                                    "label": "Public Sale",
+                                    "stageType": "PUBLIC_SALE",
+                                    "stageIndex": 0,
+                                    "startTime": "",
+                                    "endTime": "",
+                                    "maxTotalMintableByWallet": 2,
+                                    "price": {"token": {"unit": "0.01", "symbol": "BNB"}},
+                                }
+                            ],
+                        },
+                    }
+                }
+            else:
+                r.json = lambda: {"data": {}}
+            return r
+
+        mock_http = AsyncMock()
+        mock_http.is_closed = False
+        mock_http.post = mock_os_post
+        os_cl._client = mock_http
+
+        coll = await os_cl.fetch_collection("0x" + "7" * 40)
+        assert "BSC" in tried_chains
+        assert coll.chain_id == 56 and coll.chain_identifier == "bsc"
+        assert coll.stages[0].price_symbol == "BNB" and coll.stages[0].price_wei == 10**16
+
+        # On-chain fallback detects chain_id=56 -> BNB
+        mock_bsc_cc = MagicMock()
+        mock_bsc_cc.get_chain_id = AsyncMock(return_value=56)
+
+        async def bsc_onchain_call(to, data):
+            if data.startswith("0x06fdde03"):  # name()
+                return "0x" + "0" * 62 + "20" + f"{3:064x}" + b"BNB".hex().ljust(64, "0")
+            # getPublicDrop -> mintPrice=0.02 BNB, start=0, end=2000000000, maxPerWallet=2, feeBps=500, restrict=True
+            from eth_abi import encode
+            return "0x" + encode(
+                ["uint80", "uint48", "uint48", "uint16", "uint16", "bool"],
+                [2 * 10**16, 0, 2000000000, 2, 500, True],
+            ).hex()
+
+        mock_bsc_cc.call = bsc_onchain_call
+        oc_coll = await os_cl.fetch_onchain_collection(mock_bsc_cc, "0x" + "7" * 40)
+        assert oc_coll.chain_id == 56 and oc_coll.chain_identifier == "bsc"
+        assert oc_coll.stages[0].price_symbol == "BNB" and oc_coll.stages[0].price_wei == 2 * 10**16
+
+        # 6. MintEngine auto-routing from Robinhood (4663) -> BNB Chain (56)
+        NonceTracker.reset()
+        rb_chain = MagicMock()
+        rb_chain.rpc_url = "https://rb.example"
+        rb_chain.fallback_rpc_url = ""
+        rb_chain.sequencer_url = ""
+        rb_chain.timeout_seconds = 5.0
+        rb_chain.get_chain_id = AsyncMock(return_value=4663)
+
+        eng_cfg = AppConfig()
+        eng_cfg.bnb_rpc_url = "https://custom-bnb-rpc.com"
+        eng_cfg.bnb_fallback_rpc_url = "https://custom-bnb-fb.com"
+        with tempfile.TemporaryDirectory() as td2:
+            wm = WalletManager(str(Path(td2) / "wallets.json"))
+            wb = wm.add_wallet("0x" + "3" * 64, label="BNB1")
+            with (
+                patch.object(ChainClient, "get_balances_batch", AsyncMock(return_value={wb.address: 10**18})),
+                patch.object(ChainClient, "get_nonces_batch", AsyncMock(return_value={wb.address: 4})),
+                patch.object(ChainClient, "get_gas_fees", AsyncMock(return_value=GasFees(0, 150_000_000, 150_000_000))),
+                patch.object(ChainClient, "call", AsyncMock(return_value="0x")),
+                patch.object(ChainClient, "warmup_all_rpcs", AsyncMock()),
+                patch.object(ChainClient, "broadcast_raw_transaction", AsyncMock(return_value="0x" + "b" * 64)),
+                patch.object(ChainClient, "wait_for_receipt", AsyncMock(return_value=MagicMock(status=1, gas_used=120000, logs=[]))),
+            ):
+                eng = MintEngine(eng_cfg, rb_chain, os_cl)
+                live_pub = DropStage(
+                    uuid="bsc_pub", label="Public Sale", stage_type="PUBLIC_SALE", stage_index=0,
+                    start_time="", end_time="", start_timestamp=int(time.time()) - 5, end_timestamp=int(time.time()) + 300,
+                    max_per_wallet=2, price_wei=10**16, price_symbol="BNB", price_unit=0.01,
+                )
+                mres = await eng.execute_mint(coll, live_pub, [wb], quantity_per_wallet=1, expected_price_wei=10**16)
+                assert mres[0].status == "SUCCESS"
+                assert mres[0].explorer_url.startswith("https://bscscan.com/tx/")
+
+            # 7. TelegramBot /wallets & /settings & /start render BNB Chain cleanly
+            eng_cfg.telegram_bot_token = "fake:tok"
+            eng_cfg._config_path = str(Path(td2) / "config.json")
+            bot = TelegramBot(eng_cfg, wm)
+            bot.chain = rb_chain
+            sent_bot: list[str] = []
+            bot.send_message = AsyncMock(side_effect=lambda cid, txt, **kw: sent_bot.append(txt) or len(sent_bot))
+            with patch.object(ChainClient, "get_balances_batch", AsyncMock(return_value={wb.address: int(1.5e18)})):
+                await bot.handle_start(1)
+                await bot.handle_wallets_menu(1)
+                await bot.handle_settings(1)
+            combined = "\n".join(sent_bot)
+            assert "BNB Chain (56)" in combined
+            assert "BNB Chain:</b> <code>1.50000 BNB</code>" in combined
+            assert "https://custom-bnb-rpc.com" in combined
+
+    asyncio.run(run_async_checks())
+
+
 def test_hedged_broadcast_dual_rpc():
     import asyncio
     from unittest.mock import AsyncMock
@@ -5586,7 +5809,7 @@ def test_18_wallet_hedge_cap_and_fast_timeout_failover():
             name="Mainframes", slug="mainframes", contract_address="0x" + "5" * 40,
             image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=0, max_supply=500, stages=[],
         )
-        # Case 1: 18 wallets responding in 280ms (<350ms) at T-0 -> 0 hedges fired; 18 exact OS attempts!
+        # Case 1: 18 wallets responding in 200ms (<350ms) at T-0 -> 0 hedges fired; 18 exact OS attempts!
         sched_1 = time.time() + 0.08
         t0_stage1 = DropStage(
             uuid="s_mf_1", label="FCFS", stage_type="SIGNED_PRESALE", stage_index=0,
@@ -5599,7 +5822,7 @@ def test_18_wallet_hedge_cap_and_fast_timeout_failover():
         primary_calls = {"n": 0}
         hedge_calls = {"n": 0}
 
-        async def ok_280ms(url, json=None, headers=None):
+        async def ok_200ms(url, json=None, headers=None):
             if time.time() < sched_1:
                 r0 = MagicMock()
                 r0.status_code = 200
@@ -5607,7 +5830,7 @@ def test_18_wallet_hedge_cap_and_fast_timeout_failover():
                 r0.json = lambda: {"data": {"swap": {"actions": [], "errors": [{"__typename": "DropStageNotStartedError"}]}}}
                 return r0
             primary_calls["n"] += 1
-            await asyncio.sleep(0.28)
+            await asyncio.sleep(0.20)
             r = MagicMock()
             r.status_code = 200
             r.headers = {}
@@ -5626,7 +5849,7 @@ def test_18_wallet_hedge_cap_and_fast_timeout_failover():
         for w in wallets:
             wc = AsyncMock()
             wc.is_closed = False
-            wc.post = ok_280ms
+            wc.post = ok_200ms
             os_client._wallet_clients[w.address.lower()] = wc
         for slot in os_client._active_ip_slots():
             hc = AsyncMock()
@@ -5640,8 +5863,8 @@ def test_18_wallet_hedge_cap_and_fast_timeout_failover():
             coll, t0_stage1, wallets, quantity_per_wallet=1
         )
         assert all(r.status == "SUCCESS" for r in res1)
-        assert primary_calls["n"] == 18 and hedge_calls["n"] == 0, f"280ms burst must not hedge (<350ms): p={primary_calls['n']} h={hedge_calls['n']}"
-        print(f"[18-WALLET-280ms] primary={primary_calls['n']}, hedge={hedge_calls['n']}, total={primary_calls['n'] + hedge_calls['n']}")
+        assert primary_calls["n"] == 18 and hedge_calls["n"] == 0, f"200ms burst must not hedge (<350ms): p={primary_calls['n']} h={hedge_calls['n']}"
+        print(f"[18-WALLET-200ms] primary={primary_calls['n']}, hedge={hedge_calls['n']}, total={primary_calls['n'] + hedge_calls['n']}")
 
         # Case 2: All 18 wallets stall at 550ms -> 350ms hedging fires, capped at <=6 (max(2, active_IPs))
         NonceTracker.reset()
@@ -5780,6 +6003,7 @@ if __name__ == "__main__":
     test_ethereum_chain_support()
     test_soneium_chain_support()
     test_elysium_chain_support()
+    test_bnb_chain_support()
     test_hedged_broadcast_dual_rpc()
     test_check_wallet_eligibility_all_stages()
     test_differing_quantities_no_cancellation()

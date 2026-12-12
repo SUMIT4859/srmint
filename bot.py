@@ -167,7 +167,7 @@ class TelegramBot:
         text = (
             "<b>🌊 OpenSea High-Speed Multi-Wallet Minter</b>\n\n"
             f"⚡ <b>Status:</b> Ready\n"
-            f"🔗 <b>Supported Chains:</b> Robinhood (4663), Ink (57073), Ethereum (1), Soneium (1868) & Elysium (99901)\n"
+            f"🔗 <b>Supported Chains:</b> Robinhood (4663), Ink (57073), Ethereum (1), Soneium (1868), Elysium (99901) & BNB Chain (56)\n"
             f"⚡ <b>Default Route:</b> {chain_text}\n"
             f"💼 <b>Configured Wallets:</b> {wallet_count} wallet(s)\n"
             f"{proxy_line}\n"
@@ -263,15 +263,16 @@ class TelegramBot:
             status_text = "🔴 <b>ENDED</b>"
 
         # Prominently format mint price
+        native_sym = chain_info.get("symbol", "ETH")
         if stage.price_wei == 0:
-            price_display = "🆓 <b>FREE (0 ETH)</b>"
-            guard_label = "FREE (0 ETH)"
+            price_display = f"🆓 <b>FREE (0 {native_sym})</b>"
+            guard_label = f"FREE (0 {native_sym})"
         else:
-            price_display = f"<b>{stage.price_unit} {stage.price_symbol}</b> (~{stage.price_wei / 1e18:.6f} ETH)"
+            price_display = f"<b>{stage.price_unit} {stage.price_symbol}</b> (~{stage.price_wei / 1e18:.6f} {native_sym})"
             guard_label = f"{stage.price_unit} {stage.price_symbol}"
 
         all_configured_wallets = self.wallets.get_all()
-        eth_usd_rate = await get_eth_usd_rate()
+        eth_usd_rate = await get_eth_usd_rate() if native_sym == "ETH" else await get_eth_usd_rate(native_sym)
 
         # Check eligibility upfront for private/allowlist stages
         if force_refresh_eligibility:
@@ -520,7 +521,8 @@ class TelegramBot:
         }
 
         # Upfront eligibility & per-wallet price verification BEFORE schedule or fire!
-        eth_usd_rate = await get_eth_usd_rate()
+        launch_sym = get_chain_info(coll.chain_id).get("symbol", "ETH")
+        eth_usd_rate = await get_eth_usd_rate() if launch_sym == "ETH" else await get_eth_usd_rate(launch_sym)
 
         if not stage.is_public:
             valid_wallets = []
@@ -842,18 +844,19 @@ class TelegramBot:
             except Exception:
                 return {}
 
-        rb_balances, ink_balances, eth_balances, soneium_balances, elysium_balances = await asyncio.gather(
+        rb_balances, ink_balances, eth_balances, soneium_balances, elysium_balances, bnb_balances = await asyncio.gather(
             fetch_rb_balances(),
             fetch_chain_balances(self.config.ink_rpc_url, self.config.ink_fallback_rpc_url),
             fetch_chain_balances(self.config.eth_rpc_url, self.config.eth_fallback_rpc_url),
             fetch_chain_balances(self.config.soneium_rpc_url, self.config.soneium_fallback_rpc_url),
             fetch_chain_balances(self.config.elysium_rpc_url, self.config.elysium_fallback_rpc_url),
+            fetch_chain_balances(self.config.bnb_rpc_url, self.config.bnb_fallback_rpc_url),
             return_exceptions=False,
         )
 
         lines = [
             f"💼 <b>Configured Wallets ({len(wallets)}):</b>",
-            "<i>Multi-Chain Active: Robinhood, Ink, Ethereum, Soneium & Elysium</i>\n",
+            "<i>Multi-Chain Active: Robinhood, Ink, Ethereum, Soneium, Elysium & BNB Chain</i>\n",
         ]
         for idx, w in enumerate(wallets):
             rb_bal = rb_balances.get(w.address, 0) / 1e18
@@ -861,6 +864,7 @@ class TelegramBot:
             eth_bal = eth_balances.get(w.address, 0) / 1e18
             son_bal = soneium_balances.get(w.address, 0) / 1e18
             ely_bal = elysium_balances.get(w.address, 0) / 1e18
+            bnb_bal = bnb_balances.get(w.address, 0) / 1e18
             lines.append(
                 f"<b>{idx+1}. {w.label}</b> (<code>{w.short_address}</code>)\n"
                 f"   • <b>Robinhood:</b> <code>{rb_bal:.5f} ETH</code>\n"
@@ -868,6 +872,7 @@ class TelegramBot:
                 f"   • <b>Ethereum:</b> <code>{eth_bal:.5f} ETH</code>\n"
                 f"   • <b>Soneium:</b> <code>{son_bal:.5f} ETH</code>\n"
                 f"   • <b>Elysium:</b> <code>{ely_bal:.5f} HYPE</code>\n"
+                f"   • <b>BNB Chain:</b> <code>{bnb_bal:.5f} BNB</code>\n"
             )
 
         lines.append("To delete a wallet: <code>/delwallet &lt;number&gt;</code>")
@@ -1138,7 +1143,21 @@ class TelegramBot:
         except Exception as e:
             report.append(f"❌ <b>Elysium RPC Error:</b> {e}\n")
 
-        # 6. OpenSea & Proxy Pool Health Check
+        # 6. BNB Chain RPC Check
+        t_bnb = time.time()
+        try:
+            async with ChainClient(self.config.bnb_rpc_url, fallback_rpc_url=self.config.bnb_fallback_rpc_url, timeout_seconds=5.0) as bnb_chain:
+                bnb_id = await bnb_chain.get_chain_id()
+                bnb_block = await bnb_chain.get_block_number()
+                bnb_ms = int((time.time() - t_bnb) * 1000)
+                report.append(
+                    f"✅ <b>BNB Chain RPC:</b> BNB Smart Chain (ID: {bnb_id})\n"
+                    f"   Latency: <b>{bnb_ms} ms</b> | Latest Block: #{bnb_block}\n"
+                )
+        except Exception as e:
+            report.append(f"❌ <b>BNB Chain RPC Error:</b> {e}\n")
+
+        # 7. OpenSea & Proxy Pool Health Check
         try:
             if hasattr(self.opensea, "test_proxies_opensea"):
                 px_results = await self.opensea.test_proxies_opensea()
@@ -1169,7 +1188,7 @@ class TelegramBot:
         except Exception as e:
             report.append(f"❌ <b>OpenSea Error:</b> {e}\n")
 
-        # 7. Wallets Check
+        # 8. Wallets Check
         w_count = self.wallets.count()
         report.append(f"💼 <b>Wallets Loaded:</b> {w_count} wallet(s)")
 
@@ -1203,6 +1222,7 @@ class TelegramBot:
             f"• <b>Ethereum RPC:</b> <code>{self.config.eth_rpc_url}</code>\n"
             f"• <b>Soneium RPC:</b> <code>{self.config.soneium_rpc_url}</code>\n"
             f"• <b>Elysium RPC:</b> <code>{self.config.elysium_rpc_url}</code>\n"
+            f"• <b>BNB Chain RPC:</b> <code>{self.config.bnb_rpc_url}</code>\n"
             f"• <b>Default Network:</b> {network_name}\n"
             f"• <b>Gas Limit:</b> {self.config.gas_limit}\n"
             f"• <b>Active Fee Multiplier:</b> {self.config.fee_multiplier}x\n"
