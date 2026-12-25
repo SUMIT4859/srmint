@@ -355,7 +355,7 @@ class ChainClient:
         """Fetch live ETH/USD spot price with 60s memory cache and safe offline fallback."""
         now = time.time()
         cached_price, cached_time = self._eth_price_cache
-        if cached_price > 0 and (now - cached_time) < 60.0:
+        if cached_price > 0 and (now - cached_time) < 300.0:
             return cached_price
 
         # Fast public spot price from Coinbase (~30ms)
@@ -395,7 +395,7 @@ class ChainClient:
 
         now = time.time()
         cached_entry = self._native_price_cache.get(sym)
-        if cached_entry and cached_entry[0] > 0 and (now - cached_entry[1]) < 60.0:
+        if cached_entry and cached_entry[0] > 0 and (now - cached_entry[1]) < 300.0:
             return cached_entry[0]
 
         try:
@@ -538,6 +538,11 @@ class ChainClient:
             if chain_id == 1:
                 effective_mult = max(fee_multiplier, 2.5)
                 max_priority = max(2_000_000_000, rpc_priority * 3, priority_fee_wei)
+            elif chain_id == 4663:
+                # Robinhood Chain PGA (Dec 17 2026): Fast Mode bids competitive priority tips up to 10 Gwei
+                effective_mult = max(fee_multiplier, 3.0)
+                raw_fast_tip = max(250_000_000, int(base_fee * 10), rpc_priority * 5, priority_fee_wei * 2)
+                max_priority = min(raw_fast_tip, max(rpc_priority * 2, 10_000_000_000))
             else:
                 effective_mult = max(fee_multiplier, 3.0)
                 raw_fast_tip = max(100_000_000, int(base_fee * 5), rpc_priority * 5)
@@ -548,8 +553,12 @@ class ChainClient:
             if rpc_priority > 0:
                 min_eth_tip = max(min_eth_tip, rpc_priority)
             max_priority = max(min_eth_tip, priority_fee_wei)
+        elif chain_id == 4663:
+            # Robinhood Chain Priority Gas Auction (PGA): honor configured priority_fee_wei & live rpc_priority
+            # instead of shrinking tips down to 0.002 Gwei.
+            max_priority = max(100_000, priority_fee_wei, rpc_priority)
         else:
-            # On L2 chains (Robinhood Chain, Ink), base fee is only ~0.001-0.02 Gwei.
+            # On other L2 chains (Ink, Soneium, etc.), base fee is ~0.001-0.02 Gwei.
             # If user has an old Ethereum-scale priority fee (> base_fee), clamp it so it doesn't inflate fees by 75x!
             if priority_fee_wei > base_fee:
                 max_priority = max(100_000, int(base_fee * 0.1))

@@ -891,6 +891,130 @@ def test_bnb_chain_support():
     asyncio.run(run_async_checks())
 
 
+def test_robinhood_pga_gas_parallel_doctor_and_price_cache():
+    """Verify Dec-17 Robinhood PGA gas tips (no 0.002 Gwei shrink), 2x tip bump, 300s price cache, and parallel /doctor."""
+    from unittest.mock import patch
+    from bot import TelegramBot
+    from minter.chain import ChainClient, GasFees
+    from minter.client import CollectionInfo, DropStage
+    from minter.engine import MintEngine, NonceTracker
+    from minter.wallet import WalletAccount, WalletManager
+
+    async def run_test():
+        # 1. Robinhood (4663) honors configured priority_fee_gwei (0.05 & 0.50 Gwei) instead of shrinking to 0.002 Gwei
+        cc = ChainClient("https://rb-rpc.example")
+
+        async def rb_batch(url, calls):
+            return [{"baseFeePerGas": "0x1312d00"}, "0x0", "0x1237"]  # base=0.02 Gwei, chain_id=4663
+
+        cc._batch_rpc = rb_batch
+        norm_50 = await cc.get_gas_fees(fee_multiplier=3.0, priority_fee_gwei=0.05, fast_mode=False)
+        assert norm_50.max_priority_fee_per_gas == 50_000_000, norm_50
+        norm_500 = await cc.get_gas_fees(fee_multiplier=3.0, priority_fee_gwei=0.5, fast_mode=False)
+        assert norm_500.max_priority_fee_per_gas == 500_000_000, norm_500
+
+        # Fast mode on Robinhood bids >=0.25 Gwei and allows up to 10 Gwei under PGA spikes
+        fast_rb = await cc.get_gas_fees(fee_multiplier=3.0, priority_fee_gwei=0.05, fast_mode=True)
+        assert fast_rb.max_priority_fee_per_gas >= 250_000_000, fast_rb
+
+        async def rb_hot_batch(url, calls):
+            return [{"baseFeePerGas": "0x12a05f200"}, "0x3b9aca00", "0x1237"]  # base=5 Gwei, rpc_prio=1 Gwei
+
+        cc._batch_rpc = rb_hot_batch
+        fast_spike = await cc.get_gas_fees(fee_multiplier=3.0, priority_fee_gwei=0.05, fast_mode=True)
+        assert fast_spike.max_priority_fee_per_gas >= 5_000_000_000, fast_spike
+
+        # 2. Price cache stays valid past 60s (up to 300s) so scheduled T-10s never stalls on HTTP
+        cc._eth_price_cache = (3123.45, time.time() - 120.0)
+        assert await cc.get_eth_price_usd() == 3123.45
+        cc._native_price_cache["BNB"] = (642.10, time.time() - 120.0)
+        assert await cc.get_native_price_usd("BNB") == 642.10
+        await cc.close()
+
+        # 3. Gas-bump retry on Robinhood (4663) doubles maxPriorityFeePerGas even when fresh RPC tip is unchanged
+        NonceTracker.reset()
+        cfg = AppConfig()
+        cfg.broadcast_lead_ms = 0
+        w1 = WalletAccount("0x" + "1" * 64, label="PGA1")
+        coll = CollectionInfo(
+            name="PgaDrop", slug="pga-drop", contract_address="0x" + "2" * 40,
+            image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=0, max_supply=100, stages=[],
+        )
+        stage = DropStage(
+            uuid="s_pga", label="Public", stage_type="PUBLIC_SALE", stage_index=0,
+            start_time="", end_time="", start_timestamp=int(time.time()) - 5, end_timestamp=int(time.time()) + 200,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+        mock_ch = MagicMock()
+        mock_ch.rpc_url = "https://rb.example"
+        mock_ch.fallback_rpc_url = ""
+        mock_ch.timeout_seconds = 5.0
+        mock_ch.get_chain_id = AsyncMock(return_value=4663)
+        mock_ch.get_balances_batch = AsyncMock(return_value={w1.address: 10**18})
+        mock_ch.get_nonces_batch = AsyncMock(return_value={w1.address: 0})
+        mock_ch.get_gas_fees = AsyncMock(return_value=GasFees(20_000_000, 50_000_000, 110_000_000))
+        mock_ch.wait_for_receipt = AsyncMock(return_value=MagicMock(status=1, gas_used=120000, logs=[]))
+        seen_raws: list[bytes] = []
+
+        async def bump_once_bcast(raw_bytes):
+            seen_raws.append(raw_bytes)
+            if len(seen_raws) == 1:
+                raise RuntimeError("replacement transaction underpriced")
+            return "0x" + "d" * 64
+
+        mock_ch.broadcast_raw_transaction = bump_once_bcast
+        res = await MintEngine(cfg, mock_ch, MagicMock()).execute_mint(coll, stage, [w1], quantity_per_wallet=1)
+        assert res[0].status == "SUCCESS" and len(seen_raws) == 2 and seen_raws[0] != seen_raws[1]
+
+        # 4. Parallel /doctor runs all 6 chains + OpenSea concurrently (~0.15s vs ~0.9s sequential)
+        with tempfile.TemporaryDirectory() as td:
+            wm = WalletManager(str(Path(td) / "wallets.json"))
+            bcfg = AppConfig()
+            bcfg.telegram_bot_token = "fake:tok"
+            bcfg._config_path = str(Path(td) / "config.json")
+            bot = TelegramBot(bcfg, wm)
+            bot.send_message = AsyncMock(return_value=77)
+            edited: list[str] = []
+            bot.edit_message = AsyncMock(side_effect=lambda cid, mid, txt, **kw: edited.append(txt))
+
+            async def slow_rb_id():
+                await asyncio.sleep(0.15)
+                return 4663
+
+            async def slow_px_check():
+                await asyncio.sleep(0.15)
+                return [{"label": "Direct (Server IP)", "ok": True, "warm_ms": 20, "cold_ms": 50, "error": ""}]
+
+            rb_doc = MagicMock()
+            rb_doc.get_chain_id = slow_rb_id
+            rb_doc.get_block_number = AsyncMock(return_value=100)
+            rb_doc.get_block_timestamp = AsyncMock(return_value=int(time.time()))
+            rb_doc.get_all_rpc_endpoints = MagicMock(return_value=[])
+            bot.chain = rb_doc
+
+            bot.opensea = MagicMock()
+            bot.opensea.proxies = []
+            bot.opensea.test_proxies_opensea = slow_px_check
+
+            async def slow_other_chain_id(self_cl):
+                await asyncio.sleep(0.15)
+                if "bnb" in (self_cl.rpc_url or "").lower() or self_cl.rpc_url == bcfg.bnb_rpc_url:
+                    return 56
+                return 1
+
+            with (
+                patch.object(ChainClient, "get_chain_id", slow_other_chain_id),
+                patch.object(ChainClient, "get_block_number", AsyncMock(return_value=999)),
+            ):
+                t_doc = time.time()
+                await bot.handle_doctor(1)
+                el_doc = time.time() - t_doc
+            assert el_doc < 0.55, f"Expected parallel /doctor (<0.55s vs >=1.0s sequential), took {el_doc:.2f}s"
+            assert edited and "BNB Chain RPC:" in edited[0] and "Robinhood Primary:" in edited[0]
+
+    asyncio.run(run_test())
+
+
 def test_hedged_broadcast_dual_rpc():
     import asyncio
     from unittest.mock import AsyncMock
@@ -6004,6 +6128,7 @@ if __name__ == "__main__":
     test_soneium_chain_support()
     test_elysium_chain_support()
     test_bnb_chain_support()
+    test_robinhood_pga_gas_parallel_doctor_and_price_cache()
     test_hedged_broadcast_dual_rpc()
     test_check_wallet_eligibility_all_stages()
     test_differing_quantities_no_cancellation()

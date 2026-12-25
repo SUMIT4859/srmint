@@ -1047,146 +1047,107 @@ class TelegramBot:
 
         report = ["<b>🩺 Diagnostics Report:</b>\n"]
 
-        # 1. Robinhood RPC + Multi-RPC Shotgun Endpoint Check
-        t0 = time.time()
-        try:
-            chain_id = await self.chain.get_chain_id()
-            block_num = await self.chain.get_block_number()
-            block_ts = await self.chain.get_block_timestamp()
-            rpc_ms = int((time.time() - t0) * 1000)
-            chain_info = get_chain_info(chain_id)
-            skew = abs(int(time.time()) - block_ts)
-            report.append(
-                f"✅ <b>Robinhood Primary:</b> {chain_info['name']} (ID: {chain_id})\n"
-                f"   Latency: <b>{rpc_ms} ms</b> | Block: #{block_num} | Skew: ~{skew}s"
-            )
-            extra_endpoints = (
-                self.chain.get_all_rpc_endpoints()
-                if hasattr(self.chain, "get_all_rpc_endpoints")
-                else []
-            )
-            if len(extra_endpoints) > 1:
-                async def probe_rpc(u: str) -> str:
-                    tp = time.time()
-                    try:
-                        cl = await self.chain.get_client()
-                        rp = await cl.post(u, json={"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []}, headers={"Content-Type": "application/json"})
-                        dt = int((time.time() - tp) * 1000)
-                        host = u.split("//", 1)[-1].split("/", 1)[0]
-                        if rp.status_code == 200 and rp.json().get("result"):
-                            return f"   • ✅ <code>{host}</code>: <b>{dt}ms</b>"
-                        return f"   • ⚠️ <code>{host}</code>: HTTP {rp.status_code}"
-                    except Exception as ex:
-                        host = u.split("//", 1)[-1].split("/", 1)[0]
-                        return f"   • ❌ <code>{host}</code>: {type(ex).__name__}"
-
-                ep_lines = await asyncio.gather(*[probe_rpc(u) for u in extra_endpoints])
-                report.append("\n".join(ep_lines) + "\n")
-            else:
-                report.append("")
-        except Exception as e:
-            report.append(f"❌ <b>Robinhood RPC Error:</b> {e}\n")
-
-        # 2. Ink RPC Check
-        t_ink = time.time()
-        try:
-            async with ChainClient(self.config.ink_rpc_url, fallback_rpc_url=self.config.ink_fallback_rpc_url, timeout_seconds=5.0) as ink_chain:
-                ink_id = await ink_chain.get_chain_id()
-                ink_block = await ink_chain.get_block_number()
-                ink_ms = int((time.time() - t_ink) * 1000)
-                report.append(
-                    f"✅ <b>Ink RPC:</b> Ink Mainnet (ID: {ink_id})\n"
-                    f"   Latency: <b>{ink_ms} ms</b> | Latest Block: #{ink_block}\n"
+        async def _check_robinhood() -> list[str]:
+            lines: list[str] = []
+            t0 = time.time()
+            try:
+                chain_id = await self.chain.get_chain_id()
+                block_num = await self.chain.get_block_number()
+                block_ts = await self.chain.get_block_timestamp()
+                rpc_ms = int((time.time() - t0) * 1000)
+                chain_info = get_chain_info(chain_id)
+                skew = abs(int(time.time()) - block_ts)
+                lines.append(
+                    f"✅ <b>Robinhood Primary:</b> {chain_info['name']} (ID: {chain_id})\n"
+                    f"   Latency: <b>{rpc_ms} ms</b> | Block: #{block_num} | Skew: ~{skew}s"
                 )
-        except Exception as e:
-            report.append(f"❌ <b>Ink RPC Error:</b> {e}\n")
-
-        # 3. Ethereum RPC Check
-        t_eth = time.time()
-        try:
-            async with ChainClient(self.config.eth_rpc_url, fallback_rpc_url=self.config.eth_fallback_rpc_url, timeout_seconds=5.0) as eth_chain:
-                eth_id = await eth_chain.get_chain_id()
-                eth_block = await eth_chain.get_block_number()
-                eth_ms = int((time.time() - t_eth) * 1000)
-                report.append(
-                    f"✅ <b>Ethereum RPC:</b> Ethereum Mainnet (ID: {eth_id})\n"
-                    f"   Latency: <b>{eth_ms} ms</b> | Latest Block: #{eth_block}\n"
+                extra_endpoints = (
+                    self.chain.get_all_rpc_endpoints()
+                    if hasattr(self.chain, "get_all_rpc_endpoints")
+                    else []
                 )
-        except Exception as e:
-            report.append(f"❌ <b>Ethereum RPC Error:</b> {e}\n")
+                if len(extra_endpoints) > 1:
+                    async def probe_rpc(u: str) -> str:
+                        tp = time.time()
+                        try:
+                            cl = await self.chain.get_client()
+                            rp = await cl.post(u, json={"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []}, headers={"Content-Type": "application/json"})
+                            dt = int((time.time() - tp) * 1000)
+                            host = u.split("//", 1)[-1].split("/", 1)[0]
+                            if rp.status_code == 200 and rp.json().get("result"):
+                                return f"   • ✅ <code>{host}</code>: <b>{dt}ms</b>"
+                            return f"   • ⚠️ <code>{host}</code>: HTTP {rp.status_code}"
+                        except Exception as ex:
+                            host = u.split("//", 1)[-1].split("/", 1)[0]
+                            return f"   • ❌ <code>{host}</code>: {type(ex).__name__}"
 
-        # 4. Soneium RPC Check
-        t_son = time.time()
-        try:
-            async with ChainClient(self.config.soneium_rpc_url, fallback_rpc_url=self.config.soneium_fallback_rpc_url, timeout_seconds=5.0) as son_chain:
-                son_id = await son_chain.get_chain_id()
-                son_block = await son_chain.get_block_number()
-                son_ms = int((time.time() - t_son) * 1000)
-                report.append(
-                    f"✅ <b>Soneium RPC:</b> Soneium (ID: {son_id})\n"
-                    f"   Latency: <b>{son_ms} ms</b> | Latest Block: #{son_block}\n"
-                )
-        except Exception as e:
-            report.append(f"❌ <b>Soneium RPC Error:</b> {e}\n")
-
-        # 5. Elysium RPC Check
-        t_ely = time.time()
-        try:
-            async with ChainClient(self.config.elysium_rpc_url, fallback_rpc_url=self.config.elysium_fallback_rpc_url, timeout_seconds=5.0) as ely_chain:
-                ely_id = await ely_chain.get_chain_id()
-                ely_block = await ely_chain.get_block_number()
-                ely_ms = int((time.time() - t_ely) * 1000)
-                report.append(
-                    f"✅ <b>Elysium RPC:</b> Elysium (ID: {ely_id})\n"
-                    f"   Latency: <b>{ely_ms} ms</b> | Latest Block: #{ely_block}\n"
-                )
-        except Exception as e:
-            report.append(f"❌ <b>Elysium RPC Error:</b> {e}\n")
-
-        # 6. BNB Chain RPC Check
-        t_bnb = time.time()
-        try:
-            async with ChainClient(self.config.bnb_rpc_url, fallback_rpc_url=self.config.bnb_fallback_rpc_url, timeout_seconds=5.0) as bnb_chain:
-                bnb_id = await bnb_chain.get_chain_id()
-                bnb_block = await bnb_chain.get_block_number()
-                bnb_ms = int((time.time() - t_bnb) * 1000)
-                report.append(
-                    f"✅ <b>BNB Chain RPC:</b> BNB Smart Chain (ID: {bnb_id})\n"
-                    f"   Latency: <b>{bnb_ms} ms</b> | Latest Block: #{bnb_block}\n"
-                )
-        except Exception as e:
-            report.append(f"❌ <b>BNB Chain RPC Error:</b> {e}\n")
-
-        # 7. OpenSea & Proxy Pool Health Check
-        try:
-            if hasattr(self.opensea, "test_proxies_opensea"):
-                px_results = await self.opensea.test_proxies_opensea()
-                ok_cnt = sum(1 for r in px_results if r["ok"])
-                report.append(f"🛡️ <b>OpenSea & Proxies ({ok_cnt}/{len(px_results)} Healthy):</b>")
-                for res in px_results:
-                    if res["ok"]:
-                        report.append(f"   • ✅ <code>{res['label']}</code>: <b>{res['warm_ms']}ms</b> (cold: {res['cold_ms']}ms)")
-                    else:
-                        report.append(f"   • ❌ <code>{res['label']}</code>: <i>{res['error']}</i>")
-                priority_line = self._format_priority_summary(self.wallets.count())
-                if priority_line:
-                    report.append(f"   {priority_line}")
-                report.append("")
-            else:
-                t1 = time.time()
-                client = await self.opensea.get_client()
-                resp = await client.post(
-                    "https://gql.opensea.io/graphql",
-                    json={"operationName": "DoctorCheck", "query": "query DoctorCheck { __typename }", "variables": {}},
-                    headers={"accept": "application/json", "x-app-id": "os2-web", "origin": "https://opensea.io"},
-                )
-                os_ms = int((time.time() - t1) * 1000)
-                if resp.status_code == 200:
-                    report.append(f"✅ <b>OpenSea GraphQL Connected:</b> {os_ms} ms\n")
+                    ep_lines = await asyncio.gather(*[probe_rpc(u) for u in extra_endpoints])
+                    lines.append("\n".join(ep_lines) + "\n")
                 else:
-                    report.append(f"⚠️ <b>OpenSea Status:</b> HTTP {resp.status_code}\n")
-        except Exception as e:
-            report.append(f"❌ <b>OpenSea Error:</b> {e}\n")
+                    lines.append("")
+            except Exception as e:
+                lines.append(f"❌ <b>Robinhood RPC Error:</b> {e}\n")
+            return lines
+
+        async def _check_chain(title: str, net_label: str, rpc_url: str, fallback_url: str) -> str:
+            t_ch = time.time()
+            try:
+                async with ChainClient(rpc_url, fallback_rpc_url=fallback_url, timeout_seconds=5.0) as ch_cl:
+                    ch_id = await ch_cl.get_chain_id()
+                    ch_block = await ch_cl.get_block_number()
+                    ch_ms = int((time.time() - t_ch) * 1000)
+                    return (
+                        f"✅ <b>{title}:</b> {net_label} (ID: {ch_id})\n"
+                        f"   Latency: <b>{ch_ms} ms</b> | Latest Block: #{ch_block}\n"
+                    )
+            except Exception as e:
+                return f"❌ <b>{title} Error:</b> {e}\n"
+
+        async def _check_opensea() -> list[str]:
+            lines: list[str] = []
+            try:
+                if hasattr(self.opensea, "test_proxies_opensea"):
+                    px_results = await self.opensea.test_proxies_opensea()
+                    ok_cnt = sum(1 for r in px_results if r["ok"])
+                    lines.append(f"🛡️ <b>OpenSea & Proxies ({ok_cnt}/{len(px_results)} Healthy):</b>")
+                    for res in px_results:
+                        if res["ok"]:
+                            lines.append(f"   • ✅ <code>{res['label']}</code>: <b>{res['warm_ms']}ms</b> (cold: {res['cold_ms']}ms)")
+                        else:
+                            lines.append(f"   • ❌ <code>{res['label']}</code>: <i>{res['error']}</i>")
+                    priority_line = self._format_priority_summary(self.wallets.count())
+                    if priority_line:
+                        lines.append(f"   {priority_line}")
+                    lines.append("")
+                else:
+                    t1 = time.time()
+                    client = await self.opensea.get_client()
+                    resp = await client.post(
+                        "https://gql.opensea.io/graphql",
+                        json={"operationName": "DoctorCheck", "query": "query DoctorCheck { __typename }", "variables": {}},
+                        headers={"accept": "application/json", "x-app-id": "os2-web", "origin": "https://opensea.io"},
+                    )
+                    os_ms = int((time.time() - t1) * 1000)
+                    if resp.status_code == 200:
+                        lines.append(f"✅ <b>OpenSea GraphQL Connected:</b> {os_ms} ms\n")
+                    else:
+                        lines.append(f"⚠️ <b>OpenSea Status:</b> HTTP {resp.status_code}\n")
+            except Exception as e:
+                lines.append(f"❌ <b>OpenSea Error:</b> {e}\n")
+            return lines
+
+        rb_lines, ink_line, eth_line, son_line, ely_line, bnb_line, os_lines = await asyncio.gather(
+            _check_robinhood(),
+            _check_chain("Ink RPC", "Ink Mainnet", self.config.ink_rpc_url, self.config.ink_fallback_rpc_url),
+            _check_chain("Ethereum RPC", "Ethereum Mainnet", self.config.eth_rpc_url, self.config.eth_fallback_rpc_url),
+            _check_chain("Soneium RPC", "Soneium", self.config.soneium_rpc_url, self.config.soneium_fallback_rpc_url),
+            _check_chain("Elysium RPC", "Elysium", self.config.elysium_rpc_url, self.config.elysium_fallback_rpc_url),
+            _check_chain("BNB Chain RPC", "BNB Smart Chain", self.config.bnb_rpc_url, self.config.bnb_fallback_rpc_url),
+            _check_opensea(),
+        )
+        report.extend(rb_lines)
+        report.extend([ink_line, eth_line, son_line, ely_line, bnb_line])
+        report.extend(os_lines)
 
         # 8. Wallets Check
         w_count = self.wallets.count()

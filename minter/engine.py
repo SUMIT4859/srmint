@@ -339,6 +339,7 @@ class MintEngine:
                 wait_seconds = target_start_ts - now
                 await notify(f"⏳ Mint opens at {stage.start_time}.\nStarting countdown ({wait_seconds}s remaining)...")
                 announced_milestones: set[int] = set()
+                price_rewarmed = False
 
                 while True:
                     if self._cancel_requested:
@@ -352,6 +353,15 @@ class MintEngine:
                     rem_sec = target_start_ts - now_ts
                     if rem_sec <= 10.0:  # T-10 seconds: begin pre-signing!
                         break
+
+                    if (
+                        not price_rewarmed
+                        and rem_sec <= 20.0
+                        and custom_gas_usd > 0
+                        and hasattr(active_chain, "get_native_price_usd")
+                    ):
+                        price_rewarmed = True
+                        asyncio.create_task(active_chain.get_native_price_usd(native_sym))
 
                     # Emit each milestone at most once even when multiple 0.5s ticks fall in the same integer second
                     rem_int = int(rem_sec)
@@ -1056,12 +1066,15 @@ class MintEngine:
                                             )
                                             min_bumped_prio = max(
                                                 fresh_fees.max_priority_fee_per_gas,
-                                                gas_fees.max_priority_fee_per_gas,
+                                                gas_fees.max_priority_fee_per_gas * (2 if chain_id == 4663 else 1),
                                             )
                                             cached_bump = GasFees(
                                                 base_fee_per_gas=fresh_fees.base_fee_per_gas,
                                                 max_priority_fee_per_gas=min_bumped_prio,
-                                                max_fee_per_gas=max(min_bumped_max, min_bumped_prio),
+                                                max_fee_per_gas=max(
+                                                    min_bumped_max,
+                                                    fresh_fees.base_fee_per_gas + min_bumped_prio,
+                                                ),
                                             )
                                             bumped_gas_cache["fees"] = cached_bump
                                     to_addr, val_wei, cdata_bytes = meta
