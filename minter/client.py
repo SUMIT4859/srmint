@@ -26,6 +26,13 @@ from .constants import (
     SITE_URL,
     SIWE_STATEMENT,
     get_chain_info,
+    get_opensea_chain_slug,
+)
+from .seaport import (
+    OfferWaterfall,
+    OpenSeaOffer,
+    encode_fulfillment_transaction,
+    parse_opensea_offer,
 )
 from .wallet import WalletAccount
 
@@ -2655,5 +2662,171 @@ class OpenSeaClient:
             price_symbol=get_chain_info(getattr(collection, "chain_id", 1)).get("symbol", "ETH"),
             reason="Not on Allowlist",
         )
+
+    async def _rest_request_with_retry(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        json_body: dict[str, Any] | None = None,
+        wallet_address: str | None = None,
+        max_attempts: int = 3,
+    ) -> httpx.Response:
+        """Execute post-mint OpenSea REST API v2 request with gentle 429/5xx backoff."""
+        rcl = await self.get_rest_client(wallet_address)
+        last_resp: httpx.Response | None = None
+        for attempt in range(max_attempts):
+            if method == "POST":
+                resp = await rcl.post(url, headers=headers, json=json_body, timeout=8.0)
+            else:
+                resp = await rcl.get(url, headers=headers, timeout=8.0)
+            last_resp = resp
+            if resp.status_code == 429 and attempt + 1 < max_attempts:
+                retry_after = 0.0
+                try:
+                    ra_val = resp.headers.get("retry-after")
+                    if ra_val is not None:
+                        retry_after = float(ra_val)
+                except Exception:
+                    retry_after = 0.0
+                delay = max(retry_after, 0.5 * (attempt + 1) + random.uniform(0.05, 0.2))
+                await asyncio.sleep(min(delay, 3.0))
+                continue
+            if resp.status_code >= 500 and attempt + 1 < max_attempts:
+                await asyncio.sleep(0.25 * (attempt + 1))
+                continue
+            return resp
+        assert last_resp is not None
+        return last_resp
+
+    async def fetch_sell_offers_waterfall(
+        self,
+        collection: CollectionInfo,
+        token_ids: list[int] | None = None,
+        usd_rates: dict[str, float] | None = None,
+    ) -> OfferWaterfall:
+        """Fetch active collection, trait, and item offers and rank them highest-price first."""
+        waterfall = OfferWaterfall()
+        rates = usd_rates or {}
+        chain_slug = get_opensea_chain_slug(getattr(collection, "chain_id", 1), getattr(collection, "chain_identifier", ""))
+        headers = {"accept": "application/json"}
+        if self.api_key:
+            headers["x-api-key"] = self.api_key
+
+        async def _safe_get(url: str) -> dict[str, Any] | None:
+            try:
+                resp = await self._rest_request_with_retry("GET", url, headers=headers)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    return data if isinstance(data, dict) else None
+            except Exception:
+                pass
+            return None
+
+        col_url = f"{OPENSEA_API_V2_URL}/offers/collection/{collection.slug}"
+        all_url = f"{OPENSEA_API_V2_URL}/offers/collection/{collection.slug}/all?limit=50"
+        col_data, all_data = await asyncio.gather(_safe_get(col_url), _safe_get(all_url))
+
+        def _ingest_offer_list(payload: dict[str, Any] | None, matched_tid: int | None = None) -> None:
+            if not isinstance(payload, dict):
+                return
+            items = payload.get("offers")
+            if items is None:
+                items = payload.get("orders")
+            if items is None and payload.get("order_hash"):
+                items = [payload]
+            if not isinstance(items, list):
+                return
+            for raw in items:
+                parsed = parse_opensea_offer(
+                    raw,
+                    usd_rates=rates,
+                    default_chain=chain_slug,
+                    matched_token_id=matched_tid,
+                )
+                if parsed is not None:
+                    waterfall.add_or_merge(parsed)
+
+        _ingest_offer_list(col_data)
+        _ingest_offer_list(all_data)
+
+        # Follow one next cursor if /all returned a second page
+        next_cursor = all_data.get("next") if isinstance(all_data, dict) else None
+        if next_cursor and isinstance(next_cursor, str):
+            page2 = await _safe_get(f"{OPENSEA_API_V2_URL}/offers/collection/{collection.slug}/all?limit=50&next={next_cursor}")
+            _ingest_offer_list(page2)
+
+        # Check /nfts/{token_id}/best for higher item-specific or trait offers on minted tokens
+        unique_tids = list(dict.fromkeys(int(t) for t in (token_ids or [])))[:25]
+        if unique_tids:
+            sem = asyncio.Semaphore(4)
+
+            async def _fetch_best_for_tid(tid: int) -> None:
+                async with sem:
+                    best_url = f"{OPENSEA_API_V2_URL}/offers/collection/{collection.slug}/nfts/{tid}/best"
+                    data = await _safe_get(best_url)
+                    if data:
+                        _ingest_offer_list(data, matched_tid=tid)
+
+            await asyncio.gather(*[_fetch_best_for_tid(t) for t in unique_tids], return_exceptions=True)
+
+        waterfall.sort()
+        return waterfall
+
+    async def get_offer_fulfillment_data(
+        self,
+        offer: OpenSeaOffer,
+        collection: CollectionInfo,
+        fulfiller_address: str,
+        token_id: int,
+        units_to_fill: int = 1,
+    ) -> tuple[str, int, bytes, str]:
+        """Request Seaport fulfillment calldata for accepting `offer` with `token_id`."""
+        chain_slug = offer.chain or get_opensea_chain_slug(
+            getattr(collection, "chain_id", 1),
+            getattr(collection, "chain_identifier", ""),
+        )
+        headers = {"accept": "application/json", "content-type": "application/json"}
+        if self.api_key:
+            headers["x-api-key"] = self.api_key
+
+        url = f"{OPENSEA_API_V2_URL}/offers/fulfillment_data"
+        payload: dict[str, Any] = {
+            "offer": {
+                "hash": offer.order_hash,
+                "chain": chain_slug,
+                "protocol_address": offer.protocol_address,
+            },
+            "fulfiller": {"address": to_checksum_address(fulfiller_address)},
+            "include_optional_creator_fees": False,
+            "units_to_fill": max(1, int(units_to_fill)),
+        }
+        if offer.is_criteria_offer:
+            payload["consideration"] = {
+                "asset_contract_address": to_checksum_address(collection.contract_address),
+                "token_id": str(token_id),
+            }
+
+        resp = await self._rest_request_with_retry(
+            "POST",
+            url,
+            headers=headers,
+            json_body=payload,
+            wallet_address=fulfiller_address,
+        )
+        if resp.status_code != 200:
+            err_body = ""
+            try:
+                err_body = resp.text[:240]
+            except Exception:
+                err_body = ""
+            raise RuntimeError(f"OpenSea offer fulfillment HTTP {resp.status_code}: {err_body}")
+
+        data = resp.json()
+        tx_obj = (data.get("fulfillment_data") or {}).get("transaction") or data.get("transaction")
+        if not isinstance(tx_obj, dict) or not tx_obj:
+            raise RuntimeError("OpenSea fulfillment_data missing transaction payload")
+        return encode_fulfillment_transaction(tx_obj)
+
 
 

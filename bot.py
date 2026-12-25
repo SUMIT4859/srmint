@@ -61,6 +61,60 @@ class TelegramBot:
         self._poll_offset: int = 0
         self._seen_update_ids: set[int] = set()
 
+    @staticmethod
+    def _parse_sell_args(raw_arg: str, current_sell_count: int = 0) -> tuple[int, float, str] | None:
+        """Parse `/sell` arguments into `(sell_count, min_price, min_currency)` or `None` if invalid."""
+        tokens = [t.strip() for t in (raw_arg or "").split() if t.strip()]
+        if not tokens:
+            return None
+
+        first_low = tokens[0].lower()
+        if first_low in ("off", "0", "none", "reset", "clear", "disable", "false"):
+            return (0, 0.0, "NATIVE")
+
+        idx = 0
+        if first_low == "all":
+            sell_count = -1
+            idx = 1
+        elif first_low.isdigit():
+            sell_count = int(first_low)
+            if sell_count <= 0:
+                return (0, 0.0, "NATIVE")
+            idx = 1
+        elif first_low in ("min", "floor", ">=", "gte") or first_low.startswith("$"):
+            sell_count = current_sell_count if current_sell_count != 0 else -1
+        else:
+            return None
+
+        rest = tokens[idx:]
+        if not rest:
+            return (sell_count, 0.0, "NATIVE")
+
+        if rest[0].lower() in ("min", "floor", ">=", "gte"):
+            rest = rest[1:]
+        if not rest:
+            return None
+
+        price_tok = rest[0]
+        is_usd = price_tok.startswith("$") or price_tok.lower().endswith("usd")
+        clean_num = price_tok.lstrip("$")
+        if clean_num.lower().endswith("usd"):
+            clean_num = clean_num[:-3]
+        if len(rest) >= 2 and rest[1].lower() in ("usd", "$"):
+            is_usd = True
+        elif len(rest) >= 2 and rest[1].lower() not in ("eth", "weth", "bnb", "wbnb", "pol", "matic"):
+            return None
+        if len(rest) > 2:
+            return None
+
+        try:
+            min_price = float(clean_num)
+        except ValueError:
+            return None
+        if min_price < 0:
+            return None
+        return (sell_count, min_price, "USD" if is_usd else "NATIVE")
+
     async def get_http(self) -> httpx.AsyncClient:
         if self._http is None or self._http.is_closed:
             self._http = httpx.AsyncClient(
@@ -175,6 +229,7 @@ class TelegramBot:
             "<b>Quick Commands:</b>\n"
             "• <code>/mint &lt;url_or_contract&gt;</code> - Inspect Drop (or paste URL/Contract directly)\n"
             "• <code>/to &lt;address&gt;</code> - Auto-send minted NFTs to wallet (<code>/to off</code> to reset)\n"
+            "• <code>/sell &lt;qty|all|off&gt; [min &lt;price&gt;]</code> - Auto-sell minted NFTs at top offers\n"
             "• <code>/mints</code> - View Active/Scheduled Drops\n"
             "• <code>/wallets</code> - Manage Wallets & Balances\n"
             "• <code>/addwallet &lt;private_key&gt;</code> - Add New Wallet\n"
@@ -225,6 +280,9 @@ class TelegramBot:
                 "expected_price_symbol": initial_stage.price_symbol if initial_stage else "ETH",
                 "fast_mode": False,
                 "custom_gas_usd": 0.0,
+                "sell_count": 0,
+                "sell_min_price": 0.0,
+                "sell_min_currency": "NATIVE",
             }
             self._card_sessions[msg_id] = card_state
             self._active_sessions[chat_id] = card_state
@@ -249,6 +307,9 @@ class TelegramBot:
         fast_mode: bool = bool(session.get("fast_mode", False))
         custom_gas_usd: float = float(session.get("custom_gas_usd", 0.0))
         transfer_to: str = str(session.get("transfer_to", "") or "")
+        sell_count: int = int(session.get("sell_count", 0))
+        sell_min_price: float = float(session.get("sell_min_price", 0.0))
+        sell_min_currency: str = str(session.get("sell_min_currency", "NATIVE"))
 
         chain_info = get_chain_info(coll.chain_id)
         now = int(time.time())
@@ -368,6 +429,19 @@ class TelegramBot:
             if transfer_to
             else "📤 <b>Auto-Send NFTs:</b> Default (stay in mint wallets)\n"
         )
+        if sell_count == 0:
+            sell_line = "💰 <b>Auto-Sell Top Offer:</b> OFF (<code>/sell 10</code> or button)\n"
+        else:
+            sell_qty_lbl = "ALL minted" if sell_count < 0 else f"{sell_count} NFT(s)"
+            if sell_min_price > 0:
+                min_lbl = (
+                    f"${sell_min_price:.2f}"
+                    if sell_min_currency == "USD"
+                    else f"{sell_min_price:g} {native_sym}"
+                )
+                sell_line = f"💰 <b>Auto-Sell Top Offer:</b> 🔥 <b>Sell {sell_qty_lbl}</b> (Min ≥ {min_lbl})\n"
+            else:
+                sell_line = f"💰 <b>Auto-Sell Top Offer:</b> 🔥 <b>Sell {sell_qty_lbl}</b> (Any Top Offer)\n"
         text = (
             f"🖼️ <b>{coll.name}</b> (<code>{coll.slug}</code>)\n\n"
             f"🔗 <b>Network:</b> {chain_info['name']} (ID: {coll.chain_id})\n"
@@ -378,6 +452,7 @@ class TelegramBot:
             f"🛡️ <b>Price Guard:</b> 🔒 Locked to {guard_label} (Auto-cancels if changed!)\n"
             f"⛽ <b>Gas Mode:</b> {'🔥 <b>GAS WAR ($' + f'{custom_gas_usd:.2f})</b>' if custom_gas_usd > 0 else ('⚡ <b>FAST (Max Priority)</b>' if fast_mode else '🟢 Normal')}\n"
             f"{transfer_line}"
+            f"{sell_line}"
             f"⏱️ <b>Status:</b> {status_text}\n"
             f"🔢 <b>Quantity per Wallet:</b> {qty}\n\n"
             f"👥 <b>Selected Wallets ({len(wallets)}/{len(all_configured_wallets)}):</b>\n"
@@ -463,6 +538,19 @@ class TelegramBot:
             {"text": send_btn_text, "callback_data": "prompt_transfer_to"},
         ])
 
+        sell_btn_text = (
+            "💰 Sell: ALL"
+            if sell_count < 0
+            else (f"💰 Sell: {sell_count}" if sell_count > 0 else "💰 Auto-Sell: OFF")
+        )
+        if sell_count != 0 and sell_min_price > 0:
+            min_tag = f"${sell_min_price:g}" if sell_min_currency == "USD" else f"{sell_min_price:g}"
+            sell_btn_text += f" (≥{min_tag})"
+        buttons.append([
+            {"text": sell_btn_text, "callback_data": "cycle_sell_mode"},
+            {"text": "🏷️ Set Sell/Min", "callback_data": "prompt_sell_help"},
+        ])
+
         # Fire Button
         if len(wallets) == 0:
             fire_label = "⚠️ SELECT AT LEAST 1 WALLET"
@@ -496,6 +584,9 @@ class TelegramBot:
         fast_mode: bool = bool(session.get("fast_mode", False))
         custom_gas_usd: float = float(session.get("custom_gas_usd", 0.0))
         transfer_to: str = str(session.get("transfer_to", "") or "")
+        sell_count: int = int(session.get("sell_count", 0))
+        sell_min_price: float = float(session.get("sell_min_price", 0.0))
+        sell_min_currency: str = str(session.get("sell_min_currency", "NATIVE"))
         expected_price_wei: int = session.get("expected_price_wei", stage.price_wei)
 
         if not wallets:
@@ -699,6 +790,11 @@ class TelegramBot:
             }
             if transfer_to:
                 exec_kwargs["transfer_to"] = transfer_to
+            if sell_count != 0:
+                exec_kwargs["sell_count"] = sell_count
+                exec_kwargs["sell_min_price"] = sell_min_price
+                exec_kwargs["sell_min_currency"] = sell_min_currency
+                exec_kwargs["available_wallets"] = self.wallets.get_all()
             results: list[WalletMintResult] = await job_engine.execute_mint(**exec_kwargs)
         except asyncio.CancelledError:
             job_engine.cancel()
@@ -809,11 +905,68 @@ class TelegramBot:
                 line += f"\n   ⚠️ <b>{t_err}</b>"
             elif t_status == "SKIPPED_SAME_WALLET":
                 line += "\n   📤 Transfer: Skipped (already in target wallet)"
+            elif t_status == "SOLD_BEFORE_TRANSFER":
+                line += "\n   💰 Auto-Sold directly (no leftover to transfer)"
             if r.error_message:
                 line += f"\n   Err: <i>{r.error_message[:110]}</i>"
             summary_lines.append(line)
 
         await self.send_message(chat_id, "\n".join(summary_lines))
+
+        sell_summary = getattr(job_engine, "last_sell_summary", None)
+        if sell_summary is not None:
+            native_sym = get_chain_info(coll.chain_id).get("symbol", "ETH")
+            totals_cur = getattr(sell_summary, "totals_by_currency", {}) or {}
+            total_usd = float(getattr(sell_summary, "total_usd", 0.0) or 0.0)
+            totals_str = (
+                ", ".join(f"<b>{amt:.6g} {cur}</b>" for cur, amt in totals_cur.items())
+                if totals_cur
+                else f"<b>0 {native_sym}</b>"
+            )
+            mode_label = (
+                f"1-Wallet (<code>{sell_summary.seller_address[:6]}...{sell_summary.seller_address[-4:]}</code>)"
+                if getattr(sell_summary, "mode", "") == "consolidated_1_wallet" and getattr(sell_summary, "seller_address", "")
+                else "Multi-Wallet Direct"
+            )
+            sell_lines = [
+                f"<b>💰 Auto-Sell Results: {coll.name}</b>",
+                f"📊 <b>Sold:</b> {sell_summary.sold_count}/{sell_summary.target_count} target "
+                f"| <b>Kept:</b> {sell_summary.kept_count}/{sell_summary.total_minted_units} NFT(s)",
+                f"💵 <b>Total Received:</b> {totals_str} (~${total_usd:.2f})",
+                f"⚙️ <b>Sell Mode:</b> {mode_label}",
+            ]
+            if getattr(sell_summary, "stop_reason", ""):
+                sell_lines.append(f"ℹ️ <b>Note:</b> <i>{sell_summary.stop_reason}</i>")
+            sell_lines.append("")
+            for it in (getattr(sell_summary, "items", []) or []):
+                if it.status == "SOLD":
+                    tx_part = (
+                        f" (<a href='{it.explorer_url}'>{it.tx_hash[:10]}...{it.tx_hash[-6:]}</a>)"
+                        if it.tx_hash
+                        else ""
+                    )
+                    sell_lines.append(
+                        f"✅ <b>{it.wallet_label}</b> | Token <code>#{it.token_id}</code> → "
+                        f"<b>{it.price_unit:.6g} {it.currency}</b> (~${it.usd_price:.2f}){tx_part}"
+                    )
+                elif it.status == "FAILED":
+                    sell_lines.append(
+                        f"❌ <b>{it.wallet_label}</b> | Token <code>#{it.token_id}</code>: {it.error[:90]}"
+                    )
+            chunk = "\n".join(sell_lines)
+            if len(chunk) <= 3900:
+                await self.send_message(chat_id, chunk)
+            else:
+                header_part = "\n".join(sell_lines[:5])
+                buf = [header_part]
+                for ln in sell_lines[5:]:
+                    if sum(len(x) + 1 for x in buf) + len(ln) > 3800:
+                        await self.send_message(chat_id, "\n".join(buf))
+                        buf = [ln]
+                    else:
+                        buf.append(ln)
+                if buf:
+                    await self.send_message(chat_id, "\n".join(buf))
 
     # ------------------ Wallet Handlers ------------------
 
@@ -1282,6 +1435,30 @@ class TelegramBot:
                 text="💡 To set exact custom $ max gas, send: /gas <amount> (e.g. /gas 0.75 or /gas 2.50). Send /gas 0 to reset.",
                 show_alert=True,
             )
+        elif data == "cycle_sell_mode":
+            if session:
+                curr_cnt = int(session.get("sell_count", 0))
+                # Cycle: OFF (0) -> 5 -> 10 -> ALL (-1) -> OFF (0)
+                if curr_cnt == 0:
+                    session["sell_count"] = 5
+                elif curr_cnt > 0 and curr_cnt < 10:
+                    session["sell_count"] = 10
+                elif curr_cnt >= 10:
+                    session["sell_count"] = -1
+                else:
+                    session["sell_count"] = 0
+                    session["sell_min_price"] = 0.0
+                    session["sell_min_currency"] = "NATIVE"
+                await self.render_mint_card(chat_id, msg_id)
+        elif data == "prompt_sell_help":
+            await self.answer_callback(
+                cb_id,
+                text=(
+                    "💡 Send /sell 10 (sell 10 NFTs at top offer), /sell all, "
+                    "/sell 10 min 0.002 (or min $2), or /sell off to disable."
+                ),
+                show_alert=True,
+            )
         elif data == "prompt_transfer_to":
             cur_to = str((session or {}).get("transfer_to", "") or "")
             if cur_to:
@@ -1528,6 +1705,57 @@ class TelegramBot:
                         chat_id,
                         "❌ <b>Invalid wallet address!</b>\nUsage: <code>/to 0x1234...abcd</code> or <code>/to off</code>",
                     )
+
+        elif text.split(maxsplit=1)[0].split("@", 1)[0].lower() in ("/sell", "/autosell"):
+            parts = text.split(maxsplit=1)
+            active_s = self._active_sessions.get(chat_id)
+            if len(parts) < 2 or not parts[1].strip():
+                await self.send_message(
+                    chat_id,
+                    "💰 <b>Auto-Sell Minted NFTs at Top OpenSea Offers:</b>\n"
+                    "• Sell exact number: <code>/sell 10</code> (or <code>/sell all</code>)\n"
+                    "• Set minimum price (WETH): <code>/sell 10 min 0.002</code>\n"
+                    "• Set minimum price (USD): <code>/sell 10 min $2.00</code>\n"
+                    "• Turn off: <code>/sell off</code>\n\n"
+                    "<i>(First open a drop with /mint &lt;url&gt;, then send /sell before firing! Zero slowdown on mint speed.)</i>",
+                )
+            elif not active_s:
+                await self.send_message(
+                    chat_id,
+                    "ℹ️ No active mint card found. First run <code>/mint &lt;url&gt;</code> to open a card, then send <code>/sell 10</code>!",
+                )
+            else:
+                parsed = self._parse_sell_args(parts[1].strip(), int(active_s.get("sell_count", 0)))
+                if parsed is None:
+                    await self.send_message(
+                        chat_id,
+                        "❌ <b>Invalid /sell format!</b>\n"
+                        "Examples: <code>/sell 10</code>, <code>/sell all</code>, "
+                        "<code>/sell 10 min 0.002</code>, <code>/sell 10 min $2</code>, <code>/sell off</code>",
+                    )
+                else:
+                    s_cnt, s_min, s_cur = parsed
+                    active_s["sell_count"] = s_cnt
+                    active_s["sell_min_price"] = s_min
+                    active_s["sell_min_currency"] = s_cur
+                    coll_obj = active_s.get("collection")
+                    nsym = get_chain_info(getattr(coll_obj, "chain_id", 1)).get("symbol", "ETH")
+                    if s_cnt == 0:
+                        await self.send_message(chat_id, "🔄 <b>Auto-Sell Turned OFF:</b> All minted NFTs will be kept.")
+                    else:
+                        q_desc = "ALL minted NFTs" if s_cnt < 0 else f"up to <b>{s_cnt}</b> minted NFT(s)"
+                        if s_min > 0:
+                            min_desc = f"${s_min:.2f}" if s_cur == "USD" else f"{s_min:g} {nsym}"
+                            guard_note = f"\n🛡️ <b>Min Offer Guard:</b> Will only accept offers ≥ <b>{min_desc}</b> (stops if lower!)."
+                        else:
+                            guard_note = "\n⚡ <b>Price Filter:</b> Any highest live OpenSea offer."
+                        await self.send_message(
+                            chat_id,
+                            f"💰 <b>Auto-Sell Armed:</b> Will sell {q_desc} at top OpenSea offers after mint.{guard_note}",
+                        )
+                    card_mid = active_s.get("message_id")
+                    if card_mid:
+                        await self.render_mint_card(chat_id, card_mid)
 
         elif text.startswith("/addwallet"):
             # Delete the incoming message with private key immediately for security!

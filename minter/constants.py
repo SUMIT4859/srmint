@@ -22,12 +22,21 @@ GET_MINT_STATS_SELECTOR = bytes.fromhex("840e15d4")
 # Multicall3 aggregate3 selector
 MULTICALL3_AGGREGATE3_SELECTOR = bytes.fromhex("82ad56cb")
 
-# NFT transfer selectors & event topic0 hashes (ERC-721 + ERC-1155)
+# NFT transfer & approval selectors & event topic0 hashes (ERC-721 + ERC-1155)
 ERC721_TRANSFER_FROM_SELECTOR = bytes.fromhex("23b872dd")
 ERC1155_SAFE_TRANSFER_FROM_SELECTOR = bytes.fromhex("f242432a")
+ERC721_IS_APPROVED_FOR_ALL_SELECTOR = bytes.fromhex("e985e9c5")
+ERC721_SET_APPROVAL_FOR_ALL_SELECTOR = bytes.fromhex("a22cb465")
 ERC721_TRANSFER_EVENT_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 ERC1155_TRANSFER_SINGLE_TOPIC = "0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62"
 ERC1155_TRANSFER_BATCH_TOPIC = "0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb"
+
+# OpenSea Seaport 1.6 & Conduit contracts
+OPENSEA_SEAPORT_16_ADDRESS = to_checksum_address("0x0000000000000068F116a894984e2DB1123eB395")
+OPENSEA_CONDUIT_KEY = "0x0000007b02230091a7ed01230072f7006a004d60a8d4e71d599b8104250f0000"
+OPENSEA_CONDUIT_ADDRESS = to_checksum_address("0x1E0049783F008A0085193E00003D00cd54003c71")
+OPENSEA_CONDUIT_CONTROLLER_ADDRESS = to_checksum_address("0x00000000F9490004C11Cef243f5400493c00Ad63")
+CONDUIT_CONTROLLER_GET_CONDUIT_SELECTOR = bytes.fromhex("6e9bfd9f")
 
 # OpenSea Site and API URLs
 SITE_URL = "https://opensea.io"
@@ -175,6 +184,42 @@ def get_fee_recipient(chain_id: int) -> str:
 def get_extra_rpcs(chain_id: int) -> list[str]:
     info = get_chain_info(chain_id)
     return list(info.get("extra_rpcs", []))
+
+
+_OPENSEA_CHAIN_SLUGS: dict[int, str] = {
+    1: "ethereum",
+    8453: "base",
+    137: "polygon",
+    42161: "arbitrum",
+    10: "optimism",
+    7777777: "zora",
+    81457: "blast",
+    11155111: "sepolia",
+    4663: "robinhood",
+    57073: "ink",
+    1868: "soneium",
+    99901: "elysium",
+    1339: "elysium_vulcan",
+    56: "bsc",
+}
+
+_OPENSEA_CHAIN_ALIASES: dict[str, str] = {
+    "bsc_mainnet": "bsc",
+    "binance": "bsc",
+    "bnb": "bsc",
+    "matic": "polygon",
+    "arbitrum_one": "arbitrum",
+    "ethereum_mainnet": "ethereum",
+    "mainnet": "ethereum",
+}
+
+
+def get_opensea_chain_slug(chain_id: int, chain_identifier: str = "") -> str:
+    """Return lowercase OpenSea REST API v2 chain slug (e.g. 'ethereum', 'robinhood', 'bsc')."""
+    raw = str(chain_identifier or "").strip().lower()
+    if raw:
+        return _OPENSEA_CHAIN_ALIASES.get(raw, raw)
+    return _OPENSEA_CHAIN_SLUGS.get(chain_id, "ethereum")
 
 
 # Verified error selectors computed from ProjectOpenSea/seadrop/src/lib/SeaDropErrorsAndEvents.sol

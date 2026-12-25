@@ -6071,7 +6071,721 @@ def test_18_wallet_hedge_cap_and_fast_timeout_failover():
     asyncio.run(run_test())
 
 
+def test_seaport_abi_encoding_and_offer_waterfall():
+    """Verify Seaport 1.6 encoding helpers, conduit resolution, OpenSeaClient offer REST, and waterfall ranking."""
+    from minter.client import CollectionInfo
+    from minter.constants import OPENSEA_CONDUIT_ADDRESS, OPENSEA_CONDUIT_KEY, OPENSEA_SEAPORT_16_ADDRESS
+    from minter.seaport import (
+        OfferWaterfall,
+        decode_bool_result,
+        encode_fulfillment_transaction,
+        encode_is_approved_for_all,
+        encode_set_approval_for_all,
+        offer_meets_min_price,
+        parse_opensea_offer,
+        resolve_conduit_operator,
+    )
+
+    nft_contract = "0x1111111111111111111111111111111111111111"
+    weth_addr = "0x2222222222222222222222222222222222222222"
+    buyer_addr = "0x3333333333333333333333333333333333333333"
+    seller_addr = "0x4444444444444444444444444444444444444444"
+
+    # 1. Approval ABI helpers
+    ap_query = encode_is_approved_for_all(seller_addr, OPENSEA_CONDUIT_ADDRESS)
+    assert ap_query.startswith("0xe985e9c5")
+    assert decode_bool_result("0x" + "0" * 63 + "1") is True
+    assert decode_bool_result("0x" + "0" * 64) is False
+    set_ap = encode_set_approval_for_all(OPENSEA_CONDUIT_ADDRESS, True)
+    assert set_ap[:4] == bytes.fromhex("a22cb465")
+
+    # 2. fulfillBasicOrder_efficient_6GL6yc selector checksum (0x00000000)
+    to_b, val_b, cd_b, ckey_b = encode_fulfillment_transaction(
+        {
+            "function": "fulfillBasicOrder_efficient_6GL6yc((address,uint256,uint256,...))",
+            "to": OPENSEA_SEAPORT_16_ADDRESS,
+            "value": "0",
+            "input_data": {
+                "parameters": {
+                    "considerationToken": nft_contract,
+                    "considerationIdentifier": "7",
+                    "considerationAmount": "1",
+                    "offerer": buyer_addr,
+                    "zone": "0x0000000000000000000000000000000000000000",
+                    "offerToken": weth_addr,
+                    "offerIdentifier": "0",
+                    "offerAmount": "1000000000000000",
+                    "basicOrderType": 16,
+                    "startTime": "1700000000",
+                    "endTime": "1800000000",
+                    "zoneHash": "0x" + "00" * 32,
+                    "salt": "123456",
+                    "offererConduitKey": OPENSEA_CONDUIT_KEY,
+                    "fulfillerConduitKey": OPENSEA_CONDUIT_KEY,
+                    "totalOriginalAdditionalRecipients": 0,
+                    "additionalRecipients": [],
+                    "signature": "0x" + "aa" * 65,
+                }
+            },
+        }
+    )
+    assert to_b == OPENSEA_SEAPORT_16_ADDRESS
+    assert val_b == 0
+    assert cd_b[:4] == bytes.fromhex("00000000")
+    assert ckey_b.lower() == OPENSEA_CONDUIT_KEY.lower()
+
+    # 3. fulfillAdvancedOrder (criteria collection offer) & matchAdvancedOrders
+    order_params = {
+        "offerer": buyer_addr,
+        "zone": "0x0000000000000000000000000000000000000000",
+        "offer": [{"itemType": 1, "token": weth_addr, "identifierOrCriteria": "0", "startAmount": "1000000000000000", "endAmount": "1000000000000000"}],
+        "consideration": [{"itemType": 4, "token": nft_contract, "identifierOrCriteria": "0", "startAmount": "1", "endAmount": "1", "recipient": buyer_addr}],
+        "orderType": 0,
+        "startTime": "1700000000",
+        "endTime": "1800000000",
+        "zoneHash": "0x" + "00" * 32,
+        "salt": "999",
+        "conduitKey": OPENSEA_CONDUIT_KEY,
+        "totalOriginalConsiderationItems": 1,
+    }
+    _, _, cd_adv, ckey_adv = encode_fulfillment_transaction(
+        {
+            "function": "fulfillAdvancedOrder(...)",
+            "to": OPENSEA_SEAPORT_16_ADDRESS,
+            "value": 0,
+            "input_data": {
+                "advancedOrder": {
+                    "parameters": order_params,
+                    "numerator": "1",
+                    "denominator": "1",
+                    "signature": "0x" + "bb" * 65,
+                    "extraData": "0x",
+                },
+                "criteriaResolvers": [
+                    {"orderIndex": 0, "side": 1, "index": 0, "identifier": "42", "criteriaProof": []}
+                ],
+                "fulfillerConduitKey": "0x" + "00" * 32,
+                "recipient": seller_addr,
+            },
+        }
+    )
+    assert cd_adv[:4] == bytes.fromhex("e7acab24")
+    assert ckey_adv == "0x" + "00" * 32
+
+    async def run_test():
+        assert await resolve_conduit_operator(OPENSEA_CONDUIT_KEY, OPENSEA_SEAPORT_16_ADDRESS) == OPENSEA_CONDUIT_ADDRESS
+        assert await resolve_conduit_operator("0x" + "00" * 32, OPENSEA_SEAPORT_16_ADDRESS) == OPENSEA_SEAPORT_16_ADDRESS
+
+    asyncio.run(run_test())
+
+    # 4. Waterfall ranking & min filter ($3 x2, $2.50 x5, $2 x10 at $2,500 ETH)
+    rates = {"ETH": 2500.0, "WETH": 2500.0, "NATIVE": 2500.0}
+    raw_offers = [
+        {
+            "order_hash": "0x" + "3" * 64,
+            "price_per_item": {"current": {"currency": "WETH", "decimals": 18, "value": str(int(0.0012 * 1e18))}},  # $3.00
+            "remaining_quantity": 2,
+            "criteria": {"collection": {"slug": "test"}},
+        },
+        {
+            "order_hash": "0x" + "2" * 64,
+            "price_per_item": {"current": {"currency": "WETH", "decimals": 18, "value": str(int(0.0010 * 1e18))}},  # $2.50
+            "remaining_quantity": 5,
+            "criteria": {"collection": {"slug": "test"}},
+        },
+        {
+            "order_hash": "0x" + "1" * 64,
+            "price_per_item": {"current": {"currency": "WETH", "decimals": 18, "value": str(int(0.0008 * 1e18))}},  # $2.00
+            "remaining_quantity": 10,
+            "criteria": {"collection": {"slug": "test"}},
+        },
+        {
+            "order_hash": "0x" + "9" * 64,
+            "price_per_item": {"current": {"currency": "WETH", "decimals": 18, "value": str(int(0.0020 * 1e18))}},  # $5.00 trait only on #99
+            "remaining_quantity": 1,
+            "criteria": {"collection": {"slug": "test"}, "trait": {"type": "Hat", "value": "Gold"}},
+        },
+    ]
+    wf = OfferWaterfall()
+    for ro in raw_offers:
+        po = parse_opensea_offer(ro, rates, default_chain="robinhood")
+        assert po is not None
+        wf.add_or_merge(po)
+
+    # Token #10 (no trait match) gets $3, $3, then drops to $2.50
+    p1 = wf.reserve_best_for_token(10, native_usd_rate=2500.0)
+    p2 = wf.reserve_best_for_token(11, native_usd_rate=2500.0)
+    p3 = wf.reserve_best_for_token(12, native_usd_rate=2500.0)
+    assert p1 is not None and abs(p1.usd_price - 3.0) < 1e-6
+    assert p2 is not None and abs(p2.usd_price - 3.0) < 1e-6
+    assert p3 is not None and abs(p3.usd_price - 2.5) < 1e-6
+    # Min filter test: release p3, verify $2.60 min blocks $2.50 while $2.40 allows $2.50
+    wf.release_reservation(p3.order_hash)
+    assert wf.best_price_for_token(12, min_price=2.60, min_currency="USD") is None
+    assert wf.best_price_for_token(12, min_price=0.0011, min_currency="NATIVE") is None
+    ok_250 = wf.best_price_for_token(12, min_price=2.40, min_currency="USD")
+    assert ok_250 is not None and abs(ok_250.usd_price - 2.5) < 1e-6
+    assert offer_meets_min_price(ok_250, 0.001, "NATIVE", 2500.0) is True
+
+    # 5. OpenSeaClient.fetch_sell_offers_waterfall + get_offer_fulfillment_data mocked HTTP v2 round-trip
+    async def run_client_rest_test():
+        os_cli = OpenSeaClient(api_key="test_key")
+        coll = CollectionInfo(
+            name="Test", slug="test-slug", contract_address=nft_contract, image_url="",
+            chain_identifier="ROBINHOOD", chain_id=4663, total_supply=10, max_supply=100, stages=[],
+        )
+
+        class _Resp:
+            def __init__(self, code: int, body: dict):
+                self.status_code = code
+                self._body = body
+                self.headers = {}
+                self.text = str(body)
+
+            def json(self):
+                return self._body
+
+        async def mock_get(url, headers=None, timeout=None):
+            assert headers.get("x-api-key") == "test_key"
+            if url.endswith("/offers/collection/test-slug"):
+                return _Resp(200, {"offers": [raw_offers[0], raw_offers[1]]})
+            if "/offers/collection/test-slug/all" in url:
+                return _Resp(200, {"offers": [raw_offers[2], raw_offers[3]]})
+            if url.endswith("/nfts/99/best"):
+                return _Resp(200, raw_offers[3])
+            return _Resp(404, {})
+
+        async def mock_post(url, headers=None, json=None, timeout=None):
+            assert "/offers/fulfillment_data" in url
+            assert json["offer"]["chain"] == "robinhood"  # lowercase OpenSea REST v2 slug!
+            assert json["consideration"]["token_id"] == "99"
+            return _Resp(200, {
+                "fulfillment_data": {
+                    "transaction": {
+                        "function": "fulfillAdvancedOrder(...)",
+                        "to": OPENSEA_SEAPORT_16_ADDRESS,
+                        "value": "0",
+                        "input_data": {
+                            "advancedOrder": {
+                                "parameters": order_params, "numerator": "1", "denominator": "1",
+                                "signature": "0x" + "dd" * 65, "extraData": "0x",
+                            },
+                            "criteriaResolvers": [],
+                            "fulfillerConduitKey": OPENSEA_CONDUIT_KEY,
+                            "recipient": seller_addr,
+                        },
+                    }
+                }
+            })
+
+        mock_rcl = MagicMock()
+        mock_rcl.is_closed = False
+        mock_rcl.get = AsyncMock(side_effect=mock_get)
+        mock_rcl.post = AsyncMock(side_effect=mock_post)
+        os_cli._rest_client = mock_rcl
+
+        cli_wf = await os_cli.fetch_sell_offers_waterfall(coll, token_ids=[10, 99], usd_rates=rates)
+        # Token #99 matched $5 trait offer via /nfts/99/best, whereas #10 only qualifies for $3 collection offer!
+        top_99 = cli_wf.best_price_for_token(99)
+        top_10 = cli_wf.best_price_for_token(10)
+        assert top_99 is not None and abs(top_99.usd_price - 5.0) < 1e-6
+        assert top_10 is not None and abs(top_10.usd_price - 3.0) < 1e-6
+
+        to_f, val_f, cd_f, ckey_f = await os_cli.get_offer_fulfillment_data(top_99, coll, seller_addr, 99)
+        assert to_f == OPENSEA_SEAPORT_16_ADDRESS
+        assert val_f == 0 and cd_f[:4] == bytes.fromhex("e7acab24")
+        assert ckey_f.lower() == OPENSEA_CONDUIT_KEY.lower()
+
+    asyncio.run(run_client_rest_test())
+
+
+def test_post_mint_autosell_consolidated_and_multiwallet():
+    """Verify post-mint Auto-Sell in 1-wallet (/to hub), multi-wallet direct with min stop, and external /to fallback."""
+    from typing import Any
+    from eth_utils import keccak
+    from minter.chain import GasFees, TransactionReceipt
+    from minter.client import CollectionInfo, DropStage
+    from minter.constants import (
+        ERC721_TRANSFER_EVENT_TOPIC,
+        OPENSEA_CONDUIT_ADDRESS,
+        OPENSEA_CONDUIT_KEY,
+        OPENSEA_SEADROP_ADDRESS,
+        OPENSEA_SEAPORT_16_ADDRESS,
+    )
+    from minter.engine import MintEngine, NonceTracker
+    from minter.seadrop import encode_public_mint
+    from minter.seaport import OpenSeaOffer, OfferWaterfall, encode_fulfillment_transaction
+
+    async def run_test():
+        cfg = AppConfig()
+        cfg.fee_multiplier = 1.5
+        cfg.max_priority_fee_gwei = 0.05
+        contract = "0x1111111111111111111111111111111111111111"
+        weth_addr = "0x2222222222222222222222222222222222222222"
+        buyer_addr = "0x3333333333333333333333333333333333333333"
+        coll = CollectionInfo(
+            name="AutoSell Drop",
+            slug="autosell-drop",
+            contract_address=contract,
+            image_url="",
+            chain_identifier="robinhood",
+            chain_id=4663,
+            total_supply=100,
+            max_supply=1000,
+            stages=[],
+        )
+        stage = DropStage(
+            uuid="pub",
+            label="Public Sale",
+            stage_type="PUBLIC_SALE",
+            stage_index=0,
+            start_time="2020-01-01T00:00:00Z",
+            end_time="2099-01-01T00:00:00Z",
+            start_timestamp=int(time.time()) - 10,
+            end_timestamp=int(time.time()) + 3600,
+            max_per_wallet=5,
+            price_wei=0,
+            price_symbol="ETH",
+            price_unit=0.0,
+        )
+
+        w1 = WalletAccount("0x" + "1" * 64, label="M1")
+        w2 = WalletAccount("0x" + "2" * 64, label="M2")
+        w3 = WalletAccount("0x" + "3" * 64, label="M3")
+        hub = WalletAccount("0x" + "4" * 64, label="HUB")
+
+        def _addr_topic(addr: str) -> str:
+            return "0x" + ("0" * 24) + addr[2:].lower()
+
+        def _uint_topic(val: int) -> str:
+            return "0x" + hex(val)[2:].zfill(64)
+
+        def _make_fulfill_tuple(fulfiller: str, token_id: int) -> tuple[str, int, bytes, str]:
+            order_params = {
+                "offerer": buyer_addr,
+                "zone": "0x0000000000000000000000000000000000000000",
+                "offer": [{"itemType": 1, "token": weth_addr, "identifierOrCriteria": "0", "startAmount": "1000", "endAmount": "1000"}],
+                "consideration": [{"itemType": 4, "token": contract, "identifierOrCriteria": "0", "startAmount": "1", "endAmount": "1", "recipient": buyer_addr}],
+                "orderType": 0,
+                "startTime": "1700000000",
+                "endTime": "1900000000",
+                "zoneHash": "0x" + "00" * 32,
+                "salt": str(token_id),
+                "conduitKey": OPENSEA_CONDUIT_KEY,
+                "totalOriginalConsiderationItems": 1,
+            }
+            return encode_fulfillment_transaction(
+                {
+                    "function": "fulfillAdvancedOrder(...)",
+                    "to": OPENSEA_SEAPORT_16_ADDRESS,
+                    "value": "0",
+                    "input_data": {
+                        "advancedOrder": {
+                            "parameters": order_params,
+                            "numerator": "1",
+                            "denominator": "1",
+                            "signature": "0x" + "cc" * 65,
+                            "extraData": "0x",
+                        },
+                        "criteriaResolvers": [
+                            {"orderIndex": 0, "side": 1, "index": 0, "identifier": str(token_id), "criteriaProof": []}
+                        ],
+                        "fulfillerConduitKey": OPENSEA_CONDUIT_KEY,
+                        "recipient": fulfiller,
+                    },
+                }
+            )
+
+        # --- Subtest A: Consolidated 1-Wallet Sell (/to HUB, 6 minted across 3 wallets, sell 4) ---
+        NonceTracker.reset()
+        zero_topic = "0x" + "0" * 64
+        tx_logs: dict[str, list[dict[str, Any]]] = {}
+        tids_by_sender = {w1.address.lower(): [101, 102], w2.address.lower(): [103, 104], w3.address.lower(): [105, 106]}
+
+        wallet_nonces = {w.address.lower(): 0 for w in (w1, w2, w3, hub)}
+        hub_approved = {"flag": False}
+        approval_txs = []
+        sell_txs = []
+        transfer_txs = []
+
+        chain_a = MagicMock()
+        chain_a.get_chain_id = AsyncMock(return_value=4663)
+        chain_a.get_primary_pool = MagicMock(return_value=["https://mock-rpc"])
+        chain_a.get_native_price_usd = AsyncMock(return_value=2500.0)
+        chain_a.get_gas_fees = AsyncMock(return_value=GasFees(base_fee_per_gas=20_000_000, max_priority_fee_per_gas=50_000_000, max_fee_per_gas=100_000_000))
+        chain_a.get_nonces_batch = AsyncMock(side_effect=lambda addrs: {a: wallet_nonces[a.lower()] for a in addrs})
+        chain_a.get_balances_batch = AsyncMock(side_effect=lambda addrs: {a: 10**17 for a in addrs})
+        chain_a.estimate_gas = AsyncMock(return_value=100_000)
+
+        async def mock_call_a(to, data, from_address=None, value_wei=0):
+            if str(data).startswith("0xe985e9c5"):  # isApprovedForAll
+                return "0x" + ("0" * 63 + ("1" if hub_approved["flag"] else "0"))
+            return "0x"
+
+        chain_a.call = AsyncMock(side_effect=mock_call_a)
+
+        from eth_account import Account as EthAccount
+        broadcasted_order: list[tuple[str, str, int, str]] = []
+
+        async def mock_bcast_a(raw_tx, wallet_index=None):
+            h = "0x" + keccak(raw_tx).hex()
+            sender = EthAccount.recover_transaction(raw_tx).lower()
+            raw_hex = raw_tx.hex()
+            if "161ac21f" in raw_hex and sender in tids_by_sender:
+                tx_logs[h] = [
+                    {"address": contract, "topics": [ERC721_TRANSFER_EVENT_TOPIC, zero_topic, _addr_topic(sender), _uint_topic(tid)], "data": "0x"}
+                    for tid in tids_by_sender[sender]
+                ]
+            elif "a22cb465" in raw_hex:
+                approval_txs.append((sender, h))
+                hub_approved["flag"] = True
+            elif "e7acab24" in raw_hex:
+                sell_txs.append((sender, h))
+            elif "23b872dd" in raw_hex:
+                transfer_txs.append((sender, h))
+            nonce_used = wallet_nonces.get(sender, 0)
+            wallet_nonces[sender] = nonce_used + 1
+            broadcasted_order.append((sender, h, nonce_used, raw_hex[:20]))
+            return h
+
+        chain_a.broadcast_raw_transaction = AsyncMock(side_effect=mock_bcast_a)
+        chain_a.wait_for_receipt = AsyncMock(side_effect=lambda th, **kw: TransactionReceipt(
+            transaction_hash=th, status=1, block_number=1, gas_used=80_000, effective_gas_price=70_000_000,
+            logs=tx_logs.get(th, []),
+        ))
+
+        # Waterfall: $3 x2, $2.50 x5
+        wf_a = OfferWaterfall(offers=[
+            OpenSeaOffer("0x" + "a" * 64, OPENSEA_SEAPORT_16_ADDRESS, "robinhood", int(0.0012 * 1e18), 18, "WETH", 0.0012, 3.0, 2),
+            OpenSeaOffer("0x" + "b" * 64, OPENSEA_SEAPORT_16_ADDRESS, "robinhood", int(0.0010 * 1e18), 18, "WETH", 0.0010, 2.5, 5),
+        ])
+        wf_a._by_hash = {o.order_hash: o for o in wf_a.offers}
+
+        os_a = MagicMock()
+        os_a.start_heartbeat = MagicMock()
+        os_a.stop_heartbeat = MagicMock()
+        os_a.fetch_sell_offers_waterfall = AsyncMock(return_value=wf_a)
+        os_a.get_offer_fulfillment_data = AsyncMock(
+            side_effect=lambda offer, c, addr, tid, units_to_fill=1: _make_fulfill_tuple(addr, tid)
+        )
+
+        eng_a = MintEngine(cfg, chain_a, os_a)
+        res_a = await eng_a.execute_mint(
+            coll, stage, [w1, w2, w3],
+            quantity_per_wallet=2,
+            transfer_to=hub.address,
+            sell_count=4,
+            available_wallets=[w1, w2, w3, hub],
+        )
+        assert all(r.status == "SUCCESS" for r in res_a)
+        assert len(transfer_txs) == 6  # all 6 NFTs sent from w1,w2,w3 -> hub
+        assert len(approval_txs) == 1 and approval_txs[0][0] == hub.address.lower()  # ONLY 1 approval on hub!
+        assert len(sell_txs) == 4 and all(s == hub.address.lower() for s, _ in sell_txs)
+        sum_a = eng_a.last_sell_summary
+        assert sum_a is not None
+        assert sum_a.mode == "consolidated_1_wallet"
+        assert sum_a.sold_count == 4 and sum_a.kept_count == 2
+        assert abs(sum_a.total_usd - (3.0 * 2 + 2.5 * 2)) < 1e-6
+
+        # --- Subtest B: Multi-wallet Direct (no /to), dead top offer recovery + min $2.20 stop ---
+        NonceTracker.reset()
+        wallet_nonces_b = {w.address.lower(): 0 for w in (w1, w2, w3)}
+        tx_logs_b: dict[str, list[dict[str, Any]]] = {}
+        tids_b = {w1.address.lower(): 201, w2.address.lower(): 202, w3.address.lower(): 203}
+
+        dead_order_hash = "0x" + "d" * 64
+        wf_b = OfferWaterfall(offers=[
+            OpenSeaOffer(dead_order_hash, OPENSEA_SEAPORT_16_ADDRESS, "robinhood", int(0.0020 * 1e18), 18, "WETH", 0.0020, 5.0, 1),  # snatched!
+            OpenSeaOffer("0x" + "e" * 64, OPENSEA_SEAPORT_16_ADDRESS, "robinhood", int(0.0010 * 1e18), 18, "WETH", 0.0010, 2.5, 1),  # $2.50 ok
+            OpenSeaOffer("0x" + "f" * 64, OPENSEA_SEAPORT_16_ADDRESS, "robinhood", int(0.0006 * 1e18), 18, "WETH", 0.0006, 1.5, 5),  # $1.50 < $2.20 min!
+        ])
+        wf_b._by_hash = {o.order_hash: o for o in wf_b.offers}
+
+        chain_b = MagicMock()
+        chain_b.get_chain_id = AsyncMock(return_value=4663)
+        chain_b.get_native_price_usd = AsyncMock(return_value=2500.0)
+        chain_b.get_gas_fees = AsyncMock(return_value=GasFees(base_fee_per_gas=20_000_000, max_priority_fee_per_gas=50_000_000, max_fee_per_gas=100_000_000))
+        chain_b.get_nonces_batch = AsyncMock(side_effect=lambda addrs: {a: wallet_nonces_b[a.lower()] for a in addrs})
+        chain_b.get_balances_batch = AsyncMock(side_effect=lambda addrs: {a: 10**17 for a in addrs})
+        chain_b.estimate_gas = AsyncMock(return_value=100_000)
+
+        async def mock_call_b(to, data, from_address=None, value_wei=0):
+            if str(data).startswith("0xe985e9c5"):
+                return "0x" + ("0" * 63 + "1")  # already approved
+            # Simulate dead offer reverting on eth_call
+            if "deaddead" in str(data).lower():
+                raise RuntimeError("RPC Error [eth_call]: execution reverted: OrderAlreadyFilled")
+            return "0x"
+
+        chain_b.call = AsyncMock(side_effect=mock_call_b)
+        sell_bcasts_b = []
+
+        async def mock_bcast_b(raw_tx, wallet_index=None):
+            h = "0x" + keccak(raw_tx).hex()
+            sender = EthAccount.recover_transaction(raw_tx).lower()
+            wallet_nonces_b[sender] = wallet_nonces_b.get(sender, 0) + 1
+            rh = raw_tx.hex()
+            if "161ac21f" in rh and sender in tids_b:
+                tx_logs_b[h] = [
+                    {"address": contract, "topics": [ERC721_TRANSFER_EVENT_TOPIC, zero_topic, _addr_topic(sender), _uint_topic(tids_b[sender])], "data": "0x"}
+                ]
+            elif "e7acab24" in rh:
+                sell_bcasts_b.append(h)
+            return h
+
+        chain_b.broadcast_raw_transaction = AsyncMock(side_effect=mock_bcast_b)
+        chain_b.wait_for_receipt = AsyncMock(side_effect=lambda th, **kw: TransactionReceipt(
+            transaction_hash=th, status=1, block_number=1, gas_used=80_000, effective_gas_price=70_000_000,
+            logs=tx_logs_b.get(th, []),
+        ))
+
+        os_b = MagicMock()
+        os_b.start_heartbeat = MagicMock()
+        os_b.stop_heartbeat = MagicMock()
+        os_b.fetch_sell_offers_waterfall = AsyncMock(return_value=wf_b)
+
+        async def fulfill_b(offer, c, addr, tid, units_to_fill=1):
+            if offer.order_hash == dead_order_hash:
+                return (OPENSEA_SEAPORT_16_ADDRESS, 0, bytes.fromhex("e7acab24deaddead"), OPENSEA_CONDUIT_KEY)
+            return _make_fulfill_tuple(addr, tid)
+
+        os_b.get_offer_fulfillment_data = AsyncMock(side_effect=fulfill_b)
+        eng_b = MintEngine(cfg, chain_b, os_b)
+        await eng_b.execute_mint(
+            coll, stage, [w1, w2, w3],
+            quantity_per_wallet=1,
+            sell_count=3,
+            sell_min_price=2.20,
+            sell_min_currency="USD",
+        )
+        sum_b = eng_b.last_sell_summary
+        assert sum_b is not None
+        assert len(sell_bcasts_b) == 1  # Dead $5 offer caught by eth_call (0 gas wasted!), $2.50 sold, stopped before $1.50!
+        assert sum_b.sold_count == 1
+        assert sum_b.kept_count == 2
+        assert abs(sum_b.total_usd - 2.5) < 1e-6
+        assert "below min" in sum_b.stop_reason.lower()
+
+        # --- Subtest C: External /to wallet (NOT in available_wallets) -> sell first, then transfer remaining! ---
+        NonceTracker.reset()
+        external_dest = "0x9999999999999999999999999999999999999999"
+        wallet_nonces_c = {w.address.lower(): 0 for w in (w1, w2)}
+        tx_logs_c: dict[str, list[dict[str, Any]]] = {}
+        tids_c = {w1.address.lower(): 301, w2.address.lower(): 302}
+
+        wf_c = OfferWaterfall(offers=[
+            OpenSeaOffer("0x" + "7" * 64, OPENSEA_SEAPORT_16_ADDRESS, "robinhood", int(0.0012 * 1e18), 18, "WETH", 0.0012, 3.0, 1),
+        ])
+        wf_c._by_hash = {o.order_hash: o for o in wf_c.offers}
+
+        chain_c = MagicMock()
+        chain_c.get_chain_id = AsyncMock(return_value=4663)
+        chain_c.get_native_price_usd = AsyncMock(return_value=2500.0)
+        chain_c.get_gas_fees = AsyncMock(return_value=GasFees(base_fee_per_gas=20_000_000, max_priority_fee_per_gas=50_000_000, max_fee_per_gas=100_000_000))
+        chain_c.get_nonces_batch = AsyncMock(side_effect=lambda addrs: {a: wallet_nonces_c[a.lower()] for a in addrs})
+        chain_c.get_balances_batch = AsyncMock(side_effect=lambda addrs: {a: 10**17 for a in addrs})
+        chain_c.estimate_gas = AsyncMock(return_value=100_000)
+        chain_c.call = AsyncMock(side_effect=lambda to, data, **kw: "0x" + ("0" * 63 + "1") if str(data).startswith("0xe985e9c5") else "0x")
+
+        c_events: list[str] = []
+
+        async def mock_bcast_c(raw_tx, wallet_index=None):
+            h = "0x" + keccak(raw_tx).hex()
+            sender = EthAccount.recover_transaction(raw_tx).lower()
+            wallet_nonces_c[sender] = wallet_nonces_c.get(sender, 0) + 1
+            rh = raw_tx.hex()
+            if "161ac21f" in rh and sender in tids_c:
+                tx_logs_c[h] = [
+                    {"address": contract, "topics": [ERC721_TRANSFER_EVENT_TOPIC, zero_topic, _addr_topic(sender), _uint_topic(tids_c[sender])], "data": "0x"}
+                ]
+            elif "e7acab24" in rh:
+                c_events.append(f"SELL:{sender}")
+            elif "23b872dd" in rh:
+                c_events.append(f"XFER:{sender}")
+            return h
+
+        chain_c.broadcast_raw_transaction = AsyncMock(side_effect=mock_bcast_c)
+        chain_c.wait_for_receipt = AsyncMock(side_effect=lambda th, **kw: TransactionReceipt(
+            transaction_hash=th, status=1, block_number=1, gas_used=80_000, effective_gas_price=70_000_000,
+            logs=tx_logs_c.get(th, []),
+        ))
+
+        os_c = MagicMock()
+        os_c.start_heartbeat = MagicMock()
+        os_c.stop_heartbeat = MagicMock()
+        os_c.fetch_sell_offers_waterfall = AsyncMock(return_value=wf_c)
+        os_c.get_offer_fulfillment_data = AsyncMock(
+            side_effect=lambda offer, c, addr, tid, units_to_fill=1: _make_fulfill_tuple(addr, tid)
+        )
+        eng_c = MintEngine(cfg, chain_c, os_c)
+        res_c = await eng_c.execute_mint(
+            coll, stage, [w1, w2],
+            quantity_per_wallet=1,
+            transfer_to=external_dest,
+            sell_count=1,
+            available_wallets=[w1, w2],
+        )
+        assert [e.split(":")[0] for e in c_events] == ["SELL", "XFER"]
+        assert res_c[0].transfer_status == "SOLD_BEFORE_TRANSFER"
+        assert res_c[1].transfer_status == "SENT"
+
+    asyncio.run(run_test())
+
+
+def test_telegram_sell_commands_card_and_report():
+    """Verify /sell argument parser, card cycle button, and post-mint Auto-Sell Telegram report."""
+    from bot import TelegramBot
+    from minter.client import CollectionInfo, DropStage
+    from minter.engine import AutoSellItem, AutoSellSummary, WalletMintResult
+
+    # 1. Argument parser edge cases
+    assert TelegramBot._parse_sell_args("10") == (10, 0.0, "NATIVE")
+    assert TelegramBot._parse_sell_args("all") == (-1, 0.0, "NATIVE")
+    assert TelegramBot._parse_sell_args("off") == (0, 0.0, "NATIVE")
+    assert TelegramBot._parse_sell_args("10 min 0.002") == (10, 0.002, "NATIVE")
+    assert TelegramBot._parse_sell_args("10 min $2.50") == (10, 2.5, "USD")
+    assert TelegramBot._parse_sell_args("all min 0.005") == (-1, 0.005, "NATIVE")
+    assert TelegramBot._parse_sell_args("min $3", current_sell_count=8) == (8, 3.0, "USD")
+    assert TelegramBot._parse_sell_args("badinput") is None
+
+    async def run_test():
+        coll = CollectionInfo(
+            name="SellCard Collection",
+            slug="sellcard-col",
+            contract_address="0x1111111111111111111111111111111111111111",
+            image_url="",
+            chain_identifier="robinhood",
+            chain_id=4663,
+            total_supply=10,
+            max_supply=100,
+            stages=[
+                DropStage(
+                    uuid="pub", label="Public Sale", stage_type="PUBLIC_SALE", stage_index=0,
+                    start_time="2020-01-01T00:00:00Z", end_time="2099-01-01T00:00:00Z",
+                    start_timestamp=int(time.time()) - 10, end_timestamp=int(time.time()) + 3600,
+                    max_per_wallet=5, price_wei=0, price_symbol="ETH", price_unit=0.0,
+                )
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bcfg = AppConfig()
+            bcfg.telegram_bot_token = "fake:tok"
+            wm = WalletManager(str(tmp / "wallets.json"))
+            wb1 = wm.add_wallet("0x" + "a" * 64, label="W1")
+            bot = TelegramBot(bcfg, wm)
+            bot.send_message = AsyncMock(return_value=88)
+            edited: list[tuple[str, dict]] = []
+
+            async def cap_edit(cid, mid, text, reply_markup=None):
+                edited.append((text, reply_markup or {}))
+
+            bot.edit_message = cap_edit
+            bot.answer_callback = AsyncMock()
+            bot.opensea.fetch_collection = AsyncMock(return_value=coll)
+
+            await bot.handle_mint_command(123, "https://opensea.io/collection/sellcard-col")
+            assert bot._card_sessions[88]["sell_count"] == 0
+            assert "Auto-Sell: OFF" in str(edited[-1][1])
+
+            # Cycle button: 0 -> 5 -> 10 -> -1 (ALL) -> 0
+            for expected_cnt in (5, 10, -1, 0):
+                await bot.handle_callback({
+                    "id": f"cb_{expected_cnt}",
+                    "data": "cycle_sell_mode",
+                    "message": {"chat": {"id": 123}, "message_id": 88},
+                })
+                assert bot._card_sessions[88]["sell_count"] == expected_cnt
+
+            # /sell 8 min $2.00 command
+            await bot.handle_message({"chat": {"id": 123}, "message_id": 91, "text": "/sell 8 min $2.00"})
+            assert bot._card_sessions[88]["sell_count"] == 8
+            assert bot._card_sessions[88]["sell_min_price"] == 2.0
+            assert bot._card_sessions[88]["sell_min_currency"] == "USD"
+            assert "Min ≥ $2.00" in edited[-1][0]
+
+            # Launch and verify Final Mint Results + Auto-Sell Results both arrive
+            mock_sell_summary = AutoSellSummary(
+                requested_count=8,
+                target_count=8,
+                total_minted_units=10,
+                sold_count=2,
+                kept_count=8,
+                mode="consolidated_1_wallet",
+                seller_address=wb1.address,
+                totals_by_currency={"WETH": 0.0022},
+                total_usd=5.5,
+                stop_reason="Stopped cleanly: remaining offers below min ($2.00)",
+                items=[
+                    AutoSellItem(
+                        wallet_address=wb1.address,
+                        wallet_label="W1",
+                        contract=coll.contract_address,
+                        standard="ERC721",
+                        token_id=401,
+                        status="SOLD",
+                        price_unit=0.0012,
+                        currency="WETH",
+                        usd_price=3.0,
+                        tx_hash="0x" + "5" * 64,
+                        explorer_url="https://robin.etherscan.io/tx/0x" + "5" * 64,
+                    ),
+                    AutoSellItem(
+                        wallet_address=wb1.address,
+                        wallet_label="W1",
+                        contract=coll.contract_address,
+                        standard="ERC721",
+                        token_id=402,
+                        status="SOLD",
+                        price_unit=0.0010,
+                        currency="WETH",
+                        usd_price=2.5,
+                        tx_hash="0x" + "6" * 64,
+                        explorer_url="https://robin.etherscan.io/tx/0x" + "6" * 64,
+                    ),
+                ],
+            )
+            mock_results = [
+                WalletMintResult(
+                    wallet=wb1, quantity=2, tx_hash="0x" + "1" * 64, status="SUCCESS",
+                    explorer_url="https://robin.etherscan.io/tx/0x" + "1" * 64,
+                )
+            ]
+
+            from minter import engine as eng_mod
+            orig_exec = eng_mod.MintEngine.execute_mint
+
+            async def fake_exec(self_eng, **kwargs):
+                assert kwargs.get("sell_count") == 8
+                assert kwargs.get("sell_min_price") == 2.0
+                assert kwargs.get("sell_min_currency") == "USD"
+                self_eng.last_sell_summary = mock_sell_summary
+                return mock_results
+
+            eng_mod.MintEngine.execute_mint = fake_exec
+            try:
+                bot.send_message.reset_mock()
+                await bot.handle_mint_launch(123, 88, session=bot._card_sessions[88])
+            finally:
+                eng_mod.MintEngine.execute_mint = orig_exec
+
+            sent_msgs = [call.args[1] for call in bot.send_message.call_args_list]
+            assert any("Final Mint Results" in m for m in sent_msgs)
+            sell_msg = next(m for m in sent_msgs if "Auto-Sell Results" in m)
+            assert "Sold:</b> 2/8 target" in sell_msg
+            assert "Kept:</b> 8/10 NFT(s)" in sell_msg
+            assert "0.0022 WETH" in sell_msg
+            assert "#401" in sell_msg and "#402" in sell_msg
+            assert "below min ($2.00)" in sell_msg
+
+    asyncio.run(run_test())
+
+
 if __name__ == "__main__":
+    test_seaport_abi_encoding_and_offer_waterfall()
+    test_post_mint_autosell_consolidated_and_multiwallet()
+    test_telegram_sell_commands_card_and_report()
     test_18_wallet_hedge_cap_and_fast_timeout_failover()
     test_gtd_mode_simple_fast_path_8_wallets()
     test_fcfs_450ms_hedge_no_200ms_premature_hedge_and_max4_cap()

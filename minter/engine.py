@@ -24,12 +24,19 @@ from .constants import (
     get_tx_explorer_url,
 )
 from .seadrop import (
+    MintedTokenTransfer,
     decode_get_public_drop,
     encode_erc721_transfer_from,
     encode_erc1155_safe_transfer_from,
     encode_get_public_drop,
     encode_public_mint,
     extract_minted_tokens_from_logs,
+)
+from .seaport import (
+    decode_bool_result,
+    encode_is_approved_for_all,
+    encode_set_approval_for_all,
+    resolve_conduit_operator,
 )
 from .wallet import WalletAccount
 
@@ -63,6 +70,48 @@ class WalletMintResult:
     prefetched_at_offset_s: float | None = None
     os_ttfb_ms: int = 0
     os_queue_ms: int = 0
+    sell_records: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class AutoSellItem:
+    wallet_address: str
+    wallet_label: str
+    contract: str
+    standard: str
+    token_id: int
+    status: str  # "SOLD", "SKIPPED", "FAILED"
+    price_unit: float = 0.0
+    currency: str = "WETH"
+    usd_price: float = 0.0
+    tx_hash: str = ""
+    explorer_url: str = ""
+    error: str = ""
+
+
+@dataclass
+class AutoSellSummary:
+    requested_count: int  # -1 means ALL
+    target_count: int
+    total_minted_units: int
+    sold_count: int = 0
+    kept_count: int = 0
+    mode: str = "multi_wallet"  # "consolidated_1_wallet" or "multi_wallet"
+    seller_address: str = ""
+    totals_by_currency: dict[str, float] = field(default_factory=dict)
+    total_usd: float = 0.0
+    stop_reason: str = ""
+    items: list[AutoSellItem] = field(default_factory=list)
+
+
+@dataclass
+class _SellUnit:
+    wallet: WalletAccount
+    contract: str
+    standard: str
+    token_id: int
+    mint_result: WalletMintResult | None
+    orig_index: int
 
 
 class NonceTracker:
@@ -125,6 +174,7 @@ class MintEngine:
         if self.opensea and not getattr(self.opensea, "api_key", "") and getattr(config, "opensea_api_key", ""):
             self.opensea.api_key = config.opensea_api_key
         self._cancel_requested = False
+        self.last_sell_summary: AutoSellSummary | None = None
 
     @staticmethod
     async def _send_raw_sharded(chain: Any, raw_tx: bytes, wallet_index: int) -> str:
@@ -166,9 +216,14 @@ class MintEngine:
         fast_mode: bool = False,
         custom_gas_usd: float = 0.0,
         transfer_to: str = "",
+        sell_count: int = 0,
+        sell_min_price: float = 0.0,
+        sell_min_currency: str = "NATIVE",
+        available_wallets: list[WalletAccount] | None = None,
         on_progress: Callable[[str], asyncio.Future[Any] | Any] | None = None,
     ) -> list[WalletMintResult]:
         self._cancel_requested = False
+        self.last_sell_summary = None
         nonces_reserved = False
         broadcast_started = False
         if wallet_quantities is None:
@@ -1471,12 +1526,97 @@ class MintEngine:
                 f"in <b>{total_elapsed}s</b>! ⚡"
             )
 
-            # 8. Optional Auto-Transfer of minted NFT(s) to user-specified destination wallet
-            if transfer_to and is_address(transfer_to.strip()) and success_count > 0:
+            # 8. Optional Auto-Transfer & Post-Mint Auto-Sell at Top Offers
+            success_results = [r for r in results if r.status == "SUCCESS"]
+            has_transfer = bool(transfer_to and is_address(transfer_to.strip()) and success_count > 0)
+            has_sell = bool(sell_count != 0 and success_count > 0)
+
+            if has_sell:
+                known_wallets: dict[str, WalletAccount] = {
+                    w.address.lower(): w for w in (list(wallets) + list(available_wallets or []))
+                }
+                if has_transfer:
+                    target_checksum = to_checksum_address(transfer_to.strip())
+                    hub_wallet = known_wallets.get(target_checksum.lower())
+                    if hub_wallet is not None:
+                        await self._transfer_minted_nfts(
+                            active_chain=active_chain,
+                            chain_id=chain_id,
+                            results=success_results,
+                            transfer_to=target_checksum,
+                            notify=notify,
+                        )
+                        hub_units = self._build_sell_units(
+                            [r for r in success_results if r.transfer_status in ("SENT", "SKIPPED_SAME_WALLET")],
+                            override_wallet=hub_wallet,
+                        )
+                        self.last_sell_summary = await self._sell_minted_nfts(
+                            active_chain=active_chain,
+                            chain_id=chain_id,
+                            collection=collection,
+                            units=hub_units,
+                            requested_count=sell_count,
+                            sell_min_price=sell_min_price,
+                            sell_min_currency=sell_min_currency,
+                            fast_mode=fast_mode,
+                            mode="consolidated_1_wallet",
+                            seller_address=target_checksum,
+                            notify=notify,
+                        )
+                    else:
+                        await notify(
+                            "ℹ️ <b>Auto-Sell Notice:</b> <code>/to</code> target is an external wallet (key not in bot). "
+                            "Selling requested NFTs from mint wallets first, then transferring leftovers..."
+                        )
+                        direct_units = self._build_sell_units(success_results)
+                        sell_summary = await self._sell_minted_nfts(
+                            active_chain=active_chain,
+                            chain_id=chain_id,
+                            collection=collection,
+                            units=direct_units,
+                            requested_count=sell_count,
+                            sell_min_price=sell_min_price,
+                            sell_min_currency=sell_min_currency,
+                            fast_mode=fast_mode,
+                            mode="multi_wallet",
+                            seller_address="",
+                            notify=notify,
+                        )
+                        self.last_sell_summary = sell_summary
+                        self._remove_sold_tokens_before_transfer(success_results, sell_summary)
+                        leftover_results = [r for r in success_results if r.minted_tokens]
+                        for r in success_results:
+                            if not r.minted_tokens:
+                                r.transfer_to = target_checksum
+                                r.transfer_status = "SOLD_BEFORE_TRANSFER"
+                        if leftover_results:
+                            await self._transfer_minted_nfts(
+                                active_chain=active_chain,
+                                chain_id=chain_id,
+                                results=leftover_results,
+                                transfer_to=target_checksum,
+                                notify=notify,
+                            )
+                else:
+                    direct_units = self._build_sell_units(success_results)
+                    self.last_sell_summary = await self._sell_minted_nfts(
+                        active_chain=active_chain,
+                        chain_id=chain_id,
+                        collection=collection,
+                        units=direct_units,
+                        requested_count=sell_count,
+                        sell_min_price=sell_min_price,
+                        sell_min_currency=sell_min_currency,
+                        fast_mode=fast_mode,
+                        mode="multi_wallet",
+                        seller_address="",
+                        notify=notify,
+                    )
+            elif has_transfer:
                 await self._transfer_minted_nfts(
                     active_chain=active_chain,
                     chain_id=chain_id,
-                    results=[r for r in results if r.status == "SUCCESS"],
+                    results=success_results,
                     transfer_to=transfer_to.strip(),
                     notify=notify,
                 )
@@ -1624,4 +1764,529 @@ class MintEngine:
             await notify(f"📤 <b>Auto-Transfer Done:</b> {sent_cnt}/{len(results)} wallet(s) sent to <code>{short_target}</code>!")
         else:
             await notify(f"📤 <b>Auto-Transfer Done:</b> {sent_cnt} sent, <b>{fail_cnt} not able to send</b>.")
+
+    @staticmethod
+    def _build_sell_units(
+        results: list[WalletMintResult],
+        override_wallet: WalletAccount | None = None,
+    ) -> list[_SellUnit]:
+        units: list[_SellUnit] = []
+        idx = 0
+        for r in results:
+            owner_wallet = override_wallet or r.wallet
+            for tok in (r.minted_tokens or []):
+                contract = getattr(tok, "contract", "")
+                standard = getattr(tok, "standard", "ERC721")
+                token_id = int(getattr(tok, "token_id", 0))
+                amount = max(1, int(getattr(tok, "amount", 1)))
+                copies = amount if standard == "ERC1155" else 1
+                for _ in range(copies):
+                    units.append(
+                        _SellUnit(
+                            wallet=owner_wallet,
+                            contract=contract,
+                            standard=standard,
+                            token_id=token_id,
+                            mint_result=r,
+                            orig_index=idx,
+                        )
+                    )
+                    idx += 1
+        return units
+
+    @staticmethod
+    def _remove_sold_tokens_before_transfer(
+        results: list[WalletMintResult],
+        summary: AutoSellSummary,
+    ) -> None:
+        sold_counts: dict[tuple[str, str, int], int] = {}
+        for item in summary.items:
+            if item.status == "SOLD":
+                key = (item.wallet_address.lower(), item.contract.lower(), int(item.token_id))
+                sold_counts[key] = sold_counts.get(key, 0) + 1
+        if not sold_counts:
+            return
+        for r in results:
+            remaining: list[Any] = []
+            for tok in (r.minted_tokens or []):
+                key = (r.wallet.address.lower(), getattr(tok, "contract", "").lower(), int(getattr(tok, "token_id", 0)))
+                to_drop = sold_counts.get(key, 0)
+                if to_drop <= 0:
+                    remaining.append(tok)
+                    continue
+                if getattr(tok, "standard", "ERC721") == "ERC1155":
+                    amt = int(getattr(tok, "amount", 1))
+                    if amt > to_drop:
+                        sold_counts[key] = 0
+                        tok.amount = amt - to_drop
+                        remaining.append(tok)
+                    else:
+                        sold_counts[key] = to_drop - amt
+                else:
+                    sold_counts[key] = to_drop - 1
+            r.minted_tokens = remaining
+
+    async def _sell_minted_nfts(
+        self,
+        active_chain: ChainClient,
+        chain_id: int,
+        collection: CollectionInfo,
+        units: list[_SellUnit],
+        requested_count: int,
+        sell_min_price: float,
+        sell_min_currency: str,
+        fast_mode: bool,
+        mode: str,
+        seller_address: str,
+        notify: Callable[[str], asyncio.Future[Any] | Any],
+    ) -> AutoSellSummary:
+        """Accept top OpenSea offers using waterfall pricing up to `requested_count` NFTs."""
+        total_units = len(units)
+        target_sell = total_units if requested_count < 0 else min(total_units, requested_count)
+        summary = AutoSellSummary(
+            requested_count=requested_count,
+            target_count=target_sell,
+            total_minted_units=total_units,
+            kept_count=total_units,
+            mode=mode,
+            seller_address=seller_address,
+        )
+        if total_units == 0 or target_sell <= 0:
+            summary.stop_reason = "No minted transferable NFT token ID found" if total_units == 0 else ""
+            if total_units == 0:
+                await notify("⚠️ <b>Auto-Sell Skipped:</b> No minted transferable NFT token ID found in receipts.")
+            return summary
+
+        await notify(
+            f"💰 <b>Auto-Sell Starting:</b> Checking top OpenSea offers for <b>{target_sell}/{total_units}</b> NFT(s)..."
+        )
+
+        native_sym = get_chain_info(chain_id).get("symbol", "ETH")
+        native_usd_rate = 2600.0
+        try:
+            if hasattr(active_chain, "get_native_price_usd"):
+                native_usd_rate = await active_chain.get_native_price_usd(native_sym)
+            elif hasattr(active_chain, "get_eth_price_usd"):
+                native_usd_rate = await active_chain.get_eth_price_usd()
+        except Exception:
+            native_usd_rate = {"BNB": 600.0, "POL": 0.5, "MATIC": 0.5, "HYPE": 25.0}.get(native_sym, 2600.0)
+
+        usd_rates = {
+            native_sym: native_usd_rate,
+            f"W{native_sym}": native_usd_rate,
+            "NATIVE": native_usd_rate,
+        }
+
+        if not hasattr(self.opensea, "fetch_sell_offers_waterfall") or not hasattr(self.opensea, "get_offer_fulfillment_data"):
+            summary.stop_reason = "OpenSea offer client unavailable"
+            await notify("⚠️ <b>Auto-Sell Skipped:</b> OpenSea offer endpoint not available.")
+            return summary
+
+        try:
+            waterfall = await self.opensea.fetch_sell_offers_waterfall(
+                collection,
+                token_ids=[u.token_id for u in units],
+                usd_rates=usd_rates,
+            )
+        except Exception as ex:
+            summary.stop_reason = f"Failed to load OpenSea offers: {str(ex)[:90]}"
+            await notify(f"⚠️ <b>Auto-Sell Failed:</b> {summary.stop_reason}")
+            return summary
+
+        if not waterfall.offers:
+            summary.stop_reason = "No active OpenSea offers found"
+            await notify("ℹ️ <b>Auto-Sell Finished:</b> No active OpenSea offers found — all NFTs kept.")
+            return summary
+
+        # Verify at least one offer satisfies minimum threshold before querying nonces/RPC
+        any_qualifying = any(
+            waterfall.best_price_for_token(
+                u.token_id,
+                min_price=sell_min_price,
+                min_currency=sell_min_currency,
+                native_usd_rate=native_usd_rate,
+            )
+            is not None
+            for u in units
+        )
+        if not any_qualifying:
+            summary.stop_reason = (
+                f"Best live offer is below min (${sell_min_price:.2f})"
+                if sell_min_currency == "USD"
+                else f"Best live offer is below min ({sell_min_price:g} {native_sym})"
+            )
+            await notify(f"🛑 <b>Auto-Sell Stopped:</b> {summary.stop_reason} — all {total_units} NFT(s) kept safely.")
+            return summary
+
+        seller_addrs = list(dict.fromkeys(u.wallet.address for u in units))
+        try:
+            nonces_map, balances_map, gas_fees = await asyncio.gather(
+                active_chain.get_nonces_batch(seller_addrs),
+                active_chain.get_balances_batch(seller_addrs),
+                active_chain.get_gas_fees(
+                    fee_multiplier=max(self.config.fee_multiplier, 1.5),
+                    priority_fee_gwei=self.config.max_priority_fee_gwei,
+                    fast_mode=fast_mode,
+                ),
+            )
+        except Exception as ex:
+            summary.stop_reason = f"RPC setup error before sell: {str(ex)[:90]}"
+            await notify(f"⚠️ <b>Auto-Sell Failed:</b> {summary.stop_reason}")
+            return summary
+
+        # Order units: funded wallets first, highest available token-specific offer first, preserve mint order
+        def _unit_rank(u: _SellUnit) -> tuple[int, float, int]:
+            has_gas = 1 if balances_map.get(u.wallet.address, 0) > 0 else 0
+            best_o = waterfall.best_price_for_token(
+                u.token_id,
+                min_price=sell_min_price,
+                min_currency=sell_min_currency,
+                native_usd_rate=native_usd_rate,
+            )
+            best_usd = best_o.usd_price if best_o is not None else -1.0
+            return (-has_gas, -best_usd, u.orig_index)
+
+        ordered_units = sorted(units, key=_unit_rank)
+
+        waterfall_lock = asyncio.Lock()
+        state_lock = asyncio.Lock()
+        wallet_locks: dict[str, asyncio.Lock] = {addr.lower(): asyncio.Lock() for addr in seller_addrs}
+        wallet_state: dict[str, dict[str, Any]] = {
+            addr.lower(): {
+                "nonce": nonces_map.get(addr, 0),
+                "balance": balances_map.get(addr, 0),
+                "approved": {},
+            }
+            for addr in seller_addrs
+        }
+        skipped_pairs: set[tuple[str, int]] = set()
+        sold_items: list[AutoSellItem] = []
+        other_items: list[AutoSellItem] = []
+        next_idx = 0
+        in_flight = 0
+        saw_below_min = False
+
+        async def _ensure_operator_approved(
+            unit: _SellUnit,
+            operator: str,
+            ws: dict[str, Any],
+        ) -> tuple[bool, str]:
+            ap_key = (unit.contract.lower(), operator.lower())
+            if ws["approved"].get(ap_key):
+                return True, ""
+
+            is_approved = False
+            try:
+                ap_calldata = encode_is_approved_for_all(unit.wallet.address, operator)
+                try:
+                    ap_hex = await active_chain.call(unit.contract, ap_calldata, from_address=unit.wallet.address)
+                except TypeError:
+                    ap_hex = await active_chain.call(unit.contract, ap_calldata)
+                is_approved = decode_bool_result(ap_hex)
+            except Exception:
+                is_approved = False
+
+            if is_approved:
+                ws["approved"][ap_key] = True
+                return True, ""
+
+            set_ap_bytes = encode_set_approval_for_all(operator, True)
+            set_ap_hex = "0x" + set_ap_bytes.hex()
+            if hasattr(active_chain, "estimate_gas"):
+                try:
+                    ap_gas = await active_chain.estimate_gas(
+                        unit.contract, set_ap_hex, from_address=unit.wallet.address, default_gas=75_000
+                    )
+                except Exception:
+                    ap_gas = 75_000
+            else:
+                ap_gas = 75_000
+
+            needed_wei = ap_gas * gas_fees.max_fee_per_gas
+            if ws["balance"] < needed_wei:
+                return False, "Insufficient ETH for Seaport approval gas"
+
+            ap_tx = {
+                "type": 2,
+                "chainId": chain_id,
+                "nonce": ws["nonce"],
+                "maxPriorityFeePerGas": gas_fees.max_priority_fee_per_gas,
+                "maxFeePerGas": gas_fees.max_fee_per_gas,
+                "gas": ap_gas,
+                "to": to_checksum_address(unit.contract),
+                "value": 0,
+                "data": set_ap_bytes,
+            }
+            raw_bytes, ap_hash = unit.wallet.sign_transaction(ap_tx)
+            try:
+                await self._send_raw_sharded(active_chain, raw_bytes, unit.orig_index)
+                rec = await active_chain.wait_for_receipt(ap_hash, timeout_seconds=30.0, poll_interval=0.2)
+            except Exception as ap_ex:
+                return False, f"Approval tx failed: {str(ap_ex)[:70]}"
+
+            ws["nonce"] += 1
+            if rec:
+                eff_p = rec.effective_gas_price or gas_fees.max_fee_per_gas
+                ws["balance"] = max(0, ws["balance"] - (rec.gas_used * eff_p))
+            if not rec or rec.status != 1:
+                return False, "Approval transaction reverted or timed out"
+
+            ws["approved"][ap_key] = True
+            return True, ""
+
+        async def _sell_single_unit(unit: _SellUnit) -> AutoSellItem:
+            nonlocal saw_below_min
+            last_err = ""
+            addr_low = unit.wallet.address.lower()
+            w_lock = wallet_locks[addr_low]
+            ws = wallet_state[addr_low]
+
+            for _ in range(6):
+                async with waterfall_lock:
+                    chosen = waterfall.reserve_best_for_token(
+                        unit.token_id,
+                        min_price=sell_min_price,
+                        min_currency=sell_min_currency,
+                        native_usd_rate=native_usd_rate,
+                        skipped_pairs=skipped_pairs,
+                    )
+                    if chosen is None and sell_min_price > 0:
+                        unfiltered = waterfall.best_price_for_token(unit.token_id, skipped_pairs=skipped_pairs)
+                        if unfiltered is not None:
+                            saw_below_min = True
+
+                if chosen is None:
+                    reason = last_err or (
+                        "Remaining offers below min limit" if saw_below_min else "No matching offer remaining"
+                    )
+                    return AutoSellItem(
+                        wallet_address=unit.wallet.address,
+                        wallet_label=unit.wallet.label,
+                        contract=unit.contract,
+                        standard=unit.standard,
+                        token_id=unit.token_id,
+                        status="SKIPPED",
+                        error=reason,
+                    )
+
+                try:
+                    to_addr, value_wei, sell_calldata, conduit_key = await self.opensea.get_offer_fulfillment_data(
+                        chosen,
+                        collection,
+                        unit.wallet.address,
+                        unit.token_id,
+                        units_to_fill=1,
+                    )
+                except Exception as f_ex:
+                    err_low = str(f_ex).lower()
+                    async with waterfall_lock:
+                        if any(k in err_low for k in ("criteria", "trait", "merkle", "proof", "does not match")):
+                            waterfall.release_reservation(chosen.order_hash)
+                            skipped_pairs.add((chosen.order_hash, unit.token_id))
+                        else:
+                            waterfall.mark_dead(chosen.order_hash)
+                    last_err = str(f_ex)[:90]
+                    continue
+
+                sell_hex = "0x" + sell_calldata.hex()
+                async with w_lock:
+                    operator = await resolve_conduit_operator(conduit_key, to_addr, active_chain)
+                    ok_ap, ap_err = await _ensure_operator_approved(unit, operator, ws)
+                    if not ok_ap:
+                        async with waterfall_lock:
+                            waterfall.release_reservation(chosen.order_hash)
+                        return AutoSellItem(
+                            wallet_address=unit.wallet.address,
+                            wallet_label=unit.wallet.label,
+                            contract=unit.contract,
+                            standard=unit.standard,
+                            token_id=unit.token_id,
+                            status="FAILED",
+                            error=ap_err,
+                        )
+
+                    # Free eth_call simulation catches snatched/cancelled offers without wasting gas
+                    try:
+                        try:
+                            await active_chain.call(
+                                to_addr, sell_hex, from_address=unit.wallet.address, value_wei=value_wei
+                            )
+                        except TypeError:
+                            await active_chain.call(to_addr, sell_hex)
+                    except Exception as sim_ex:
+                        sim_low = str(sim_ex).lower()
+                        async with waterfall_lock:
+                            if any(k in sim_low for k in ("criteria", "trait", "proof")):
+                                waterfall.release_reservation(chosen.order_hash)
+                                skipped_pairs.add((chosen.order_hash, unit.token_id))
+                            else:
+                                waterfall.mark_dead(chosen.order_hash)
+                        last_err = f"Offer unavailable ({str(sim_ex)[:65]})"
+                        continue
+
+                    if hasattr(active_chain, "estimate_gas"):
+                        try:
+                            sell_gas = await active_chain.estimate_gas(
+                                to_addr,
+                                sell_hex,
+                                from_address=unit.wallet.address,
+                                value_wei=value_wei,
+                                default_gas=250_000,
+                            )
+                        except TypeError:
+                            try:
+                                sell_gas = await active_chain.estimate_gas(to_addr, sell_hex, unit.wallet.address)
+                            except Exception:
+                                sell_gas = 250_000
+                        except Exception:
+                            sell_gas = 250_000
+                    else:
+                        sell_gas = 250_000
+
+                    needed_wei = value_wei + (sell_gas * gas_fees.max_fee_per_gas)
+                    if ws["balance"] < needed_wei:
+                        async with waterfall_lock:
+                            waterfall.release_reservation(chosen.order_hash)
+                        return AutoSellItem(
+                            wallet_address=unit.wallet.address,
+                            wallet_label=unit.wallet.label,
+                            contract=unit.contract,
+                            standard=unit.standard,
+                            token_id=unit.token_id,
+                            status="FAILED",
+                            error="Insufficient ETH for sell tx gas",
+                        )
+
+                    sell_tx = {
+                        "type": 2,
+                        "chainId": chain_id,
+                        "nonce": ws["nonce"],
+                        "maxPriorityFeePerGas": gas_fees.max_priority_fee_per_gas,
+                        "maxFeePerGas": gas_fees.max_fee_per_gas,
+                        "gas": sell_gas,
+                        "to": to_checksum_address(to_addr),
+                        "value": value_wei,
+                        "data": sell_calldata,
+                    }
+                    raw_bytes, sell_hash = unit.wallet.sign_transaction(sell_tx)
+                    try:
+                        await self._send_raw_sharded(active_chain, raw_bytes, unit.orig_index)
+                        rec = await active_chain.wait_for_receipt(sell_hash, timeout_seconds=30.0, poll_interval=0.2)
+                    except Exception as tx_ex:
+                        async with waterfall_lock:
+                            waterfall.mark_dead(chosen.order_hash)
+                        last_err = f"Sell broadcast failed: {str(tx_ex)[:65]}"
+                        continue
+
+                    ws["nonce"] += 1
+                    if rec:
+                        eff_p = rec.effective_gas_price or gas_fees.max_fee_per_gas
+                        ws["balance"] = max(0, ws["balance"] - value_wei - (rec.gas_used * eff_p))
+
+                    if rec and rec.status == 1:
+                        return AutoSellItem(
+                            wallet_address=unit.wallet.address,
+                            wallet_label=unit.wallet.label,
+                            contract=unit.contract,
+                            standard=unit.standard,
+                            token_id=unit.token_id,
+                            status="SOLD",
+                            price_unit=chosen.price_unit,
+                            currency=chosen.currency,
+                            usd_price=chosen.usd_price,
+                            tx_hash=sell_hash,
+                            explorer_url=get_tx_explorer_url(chain_id, sell_hash),
+                        )
+
+                    async with waterfall_lock:
+                        waterfall.mark_dead(chosen.order_hash)
+                    last_err = "Sell reverted on-chain (offer likely taken)"
+
+            return AutoSellItem(
+                wallet_address=unit.wallet.address,
+                wallet_label=unit.wallet.label,
+                contract=unit.contract,
+                standard=unit.standard,
+                token_id=unit.token_id,
+                status="FAILED",
+                error=last_err or "Failed after offer retries",
+            )
+
+        async def _worker() -> None:
+            nonlocal next_idx, in_flight
+            while True:
+                async with state_lock:
+                    if len(sold_items) + in_flight >= target_sell or next_idx >= len(ordered_units):
+                        return
+                    unit = ordered_units[next_idx]
+                    next_idx += 1
+                    in_flight += 1
+
+                item_res: AutoSellItem | None = None
+                try:
+                    item_res = await _sell_single_unit(unit)
+                except Exception as w_ex:
+                    item_res = AutoSellItem(
+                        wallet_address=unit.wallet.address,
+                        wallet_label=unit.wallet.label,
+                        contract=unit.contract,
+                        standard=unit.standard,
+                        token_id=unit.token_id,
+                        status="FAILED",
+                        error=str(w_ex)[:80],
+                    )
+                finally:
+                    async with state_lock:
+                        in_flight -= 1
+                        if item_res is not None:
+                            if item_res.status == "SOLD":
+                                sold_items.append(item_res)
+                            else:
+                                other_items.append(item_res)
+                            if unit.mint_result is not None:
+                                unit.mint_result.sell_records.append(
+                                    {
+                                        "token_id": item_res.token_id,
+                                        "status": item_res.status,
+                                        "price_unit": item_res.price_unit,
+                                        "currency": item_res.currency,
+                                        "usd_price": item_res.usd_price,
+                                        "tx_hash": item_res.tx_hash,
+                                        "error": item_res.error,
+                                    }
+                                )
+
+        worker_count = 1 if mode == "consolidated_1_wallet" else min(4, max(1, target_sell))
+        await asyncio.gather(*[_worker() for _ in range(worker_count)])
+
+        totals_cur: dict[str, float] = {}
+        total_usd = 0.0
+        for s_it in sold_items:
+            totals_cur[s_it.currency] = totals_cur.get(s_it.currency, 0.0) + s_it.price_unit
+            total_usd += s_it.usd_price
+
+        summary.sold_count = len(sold_items)
+        summary.kept_count = max(0, total_units - len(sold_items))
+        summary.totals_by_currency = totals_cur
+        summary.total_usd = total_usd
+        summary.items = sold_items + other_items
+        if summary.sold_count < target_sell and saw_below_min:
+            summary.stop_reason = (
+                f"Stopped cleanly: remaining offers below min (${sell_min_price:.2f})"
+                if sell_min_currency == "USD"
+                else f"Stopped cleanly: remaining offers below min ({sell_min_price:g} {native_sym})"
+            )
+        elif summary.sold_count < target_sell and other_items:
+            summary.stop_reason = other_items[-1].error
+
+        totals_str = (
+            ", ".join(f"{amt:.6g} {cur}" for cur, amt in totals_cur.items())
+            if totals_cur
+            else f"0 {native_sym}"
+        )
+        await notify(
+            f"💰 <b>Auto-Sell Done:</b> Sold <b>{summary.sold_count}/{target_sell}</b> NFT(s) "
+            f"(Kept: <b>{summary.kept_count}</b>) — Total: <b>{totals_str}</b> (~${total_usd:.2f})"
+        )
+        return summary
 
