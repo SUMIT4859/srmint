@@ -1671,8 +1671,11 @@ class OpenSeaClient:
                         if stage.start_timestamp > 0 and now_ts < stage.start_timestamp:
                             _set_trace(200, "AllocUnlockWait", ttfb_measured)
                             return ("retry", RuntimeError("Waiting for OpenSea stage allocation unlock..."), 0.015)
-                        _set_trace(200, "SupplyExhausted", ttfb_measured)
-                        return ("fatal", RuntimeError("Stage supply pool exhausted / allocation limit reached on OpenSea"), 0.0)
+                        if "InsufficientMintsRemainingError" in err_names:
+                            _set_trace(200, "SupplyExhausted", ttfb_measured)
+                            return ("fatal", RuntimeError("Stage supply pool exhausted / allocation limit reached on OpenSea"), 0.0)
+                        _set_trace(200, "WalletAllocExhausted", ttfb_measured)
+                        return ("fatal_alloc", RuntimeError("Wallet allocation limit reached / already minted on OpenSea"), 0.0)
 
                     _set_trace(200, first_err, ttfb_measured)
                     last_err = RuntimeError(f"OpenSea: {', '.join(err_names)}")
@@ -1848,8 +1851,9 @@ class OpenSeaClient:
             if request_timeout_s is not None:
                 gql_req_timeout = request_timeout_s
             elif _at_t0 or _in_prefetch or max_budget_seconds is not None:
-                # Unified timeout: 0.75s during aggressive first 2.0s, 2.5s during patient tail (2s-15s)
-                gql_req_timeout = 0.75 if elapsed_hot < 2.0 else 2.5
+                # Unified timeout: 1.25s during aggressive first 2.0s (avoids premature 750ms cuts on ~800-1100ms hyped OS replies),
+                # 2.5s during patient tail (2s-15s).
+                gql_req_timeout = 1.25 if elapsed_hot < 2.0 else 2.5
             else:
                 gql_req_timeout = None
             use_rest = (
@@ -2049,10 +2053,10 @@ class OpenSeaClient:
                                 _attach_stats(res[1])
                                 return res[1]
                             first_res = res
-                        # If task1 timed out/retried while backup task2 is already in flight, give task2 up to 350ms to win
+                        # If task1 timed out/retried while backup task2 is already in flight, give task2 up to 900ms to win
                         if p2:
                             first_status = first_res[0] if first_res else ""
-                            p2_wait = 0.050 if first_status in ("fatal", "fatal_elig", "decrement") else 0.350
+                            p2_wait = 0.050 if first_status in ("fatal", "fatal_alloc", "fatal_elig", "decrement") else 0.900
                             d3, p3 = await asyncio.wait(p2, timeout=p2_wait)
                             for t in d3:
                                 r_item = t.result()
@@ -2119,9 +2123,10 @@ class OpenSeaClient:
                 _attach_stats(last_err)
                 raise last_err
 
-            if status == "fatal":
+            if status in ("fatal", "fatal_alloc"):
                 if (
-                    not single_attempt
+                    status == "fatal"
+                    and not single_attempt
                     and stage.start_timestamp > 0
                     and time.time() >= stage.start_timestamp
                     and ("supply pool exhausted" in str(last_err).lower() or "allocation limit reached" in str(last_err).lower())
@@ -2150,7 +2155,7 @@ class OpenSeaClient:
                     or "already minted" in err_str
                 ):
                     if is_live or len(attempt_log) >= 5:
-                        if not single_attempt and ("supply pool exhausted" in err_str or "allocation limit reached" in err_str) and is_live and stage.start_timestamp > 0:
+                        if not single_attempt and ("supply pool exhausted" in err_str) and is_live and stage.start_timestamp > 0:
                             self._mint_exhausted_err = str(last_err)
                             self._mint_exhausted_stage = stage.uuid
                         _attach_stats(last_err)

@@ -5919,7 +5919,7 @@ def test_shared_ip_http2_pool_20s_heartbeat_and_90ms_ranking():
 
 
 def test_18_wallet_hedge_cap_and_fast_timeout_failover():
-    """Verify 18-wallet unified burst uses 350ms hedge threshold + per-mint hedge cap and recovers in 15ms from 0.75s timeouts."""
+    """Verify 18-wallet unified burst uses 350ms hedge threshold + per-mint hedge cap and recovers in 15ms from 1.25s timeouts."""
     from minter.client import CollectionInfo, DropStage, OpenSeaClient
     from minter.engine import MintEngine, NonceTracker
     from minter.wallet import WalletAccount
@@ -6031,7 +6031,7 @@ def test_18_wallet_hedge_cap_and_fast_timeout_failover():
 
         t0_stage = t0_stage2
 
-        # Case 3: Hung socket (>0.75s default aggressive timeout in first 2.0s) recovers in ~15ms on alternate IP
+        # Case 3: Hung socket (>1.25s default aggressive timeout in first 2.0s) recovers in ~15ms on alternate IP
         os_to = OpenSeaClient(api_key="k", proxies=proxies[:2])
         w1 = wallets[0]
         os_to.assign_wallet_proxies([w1])
@@ -6066,7 +6066,7 @@ def test_18_wallet_hedge_cap_and_fast_timeout_failover():
         elapsed_to = time.time() - t_to
         assert act_to.calldata == b"\xca\x11"
         assert act_to.count_timeouts == 1
-        assert elapsed_to < 0.95, f"Expected 0.75s default timeout + 15ms failover <0.95s, took {elapsed_to:.2f}s"
+        assert 1.20 <= elapsed_to < 1.50, f"Expected 1.25s timeout + 15ms failover in [1.20, 1.50)s, took {elapsed_to:.2f}s"
 
     asyncio.run(run_test())
 
@@ -6782,7 +6782,140 @@ def test_telegram_sell_commands_card_and_report():
     asyncio.run(run_test())
 
 
+def test_hyped_os_950ms_no_false_timeout_and_alloc_isolation():
+    """Verify 950ms hyped OpenSea replies complete without 750ms false timeouts, 350ms hedge rescues hangs, and per-wallet alloc errors don't abort other wallets."""
+    from eth_utils import keccak
+    from minter.chain import GasFees, TransactionReceipt
+    from minter.client import CollectionInfo, DropStage, OpenSeaClient
+    from minter.engine import MintEngine, NonceTracker
+
+    async def run_test():
+        coll = CollectionInfo(
+            name="HypedDrop", slug="hyped-drop", contract_address="0x" + "5" * 40,
+            image_url="", chain_identifier="ROBINHOOD", chain_id=4663, total_supply=500, max_supply=2000, stages=[],
+        )
+        t0_stage = DropStage(
+            uuid="hyped_fcfs", label="FCFS", stage_type="SIGNED_PRESALE", stage_index=0,
+            start_time="2020-01-01T00:00:00Z", end_time="2099-01-01T00:00:00Z",
+            start_timestamp=int(time.time()) - 0.1, end_timestamp=int(time.time()) + 3600,
+            max_per_wallet=1, price_wei=0, price_symbol="ETH", price_unit=0.0,
+        )
+        w1 = WalletAccount("0x" + "1" * 64, label="W1")
+        w2 = WalletAccount("0x" + "2" * 64, label="W2")
+        w3 = WalletAccount("0x" + "3" * 64, label="W3")
+
+        # 1) 950ms OpenSea reply completes on Attempt #1 with 0 timeouts (was previously killed at 750ms!)
+        os_950 = OpenSeaClient(api_key="k", proxies=["http://u:p@10.0.8.1:8000"])
+        os_950.assign_wallet_proxies([w1])
+        os_950.reset_mint_state()
+
+        async def slow_950ms_ok(url, json=None, headers=None):
+            await asyncio.sleep(0.95)
+            r = MagicMock()
+            r.status_code = 200
+            r.headers = {}
+            r.json = lambda: {"data": {"swap": {"actions": [{"transactionSubmissionData": {"to": "0x" + "8" * 40, "data": "0xbeef", "value": "0"}}], "errors": []}}}
+            return r
+
+        wcl_950 = AsyncMock()
+        wcl_950.is_closed = False
+        wcl_950.post = slow_950ms_ok
+        os_950._wallet_clients[w1.address.lower()] = wcl_950
+
+        act_950 = await os_950.get_mint_action_hot(
+            coll, w1, 1, t0_stage, max_attempts=6, max_budget_seconds=15.0, allow_hedging=False, skip_rest=True
+        )
+        assert act_950.calldata == b"\xbe\xef"
+        assert act_950.attempts == 1 and act_950.count_timeouts == 0
+
+        # 2) Hung primary + 350ms backup hedge surviving past 750ms completes in <0.95s via backup!
+        os_h = OpenSeaClient(api_key="k", proxies=["http://u:p@10.0.8.1:8000", "http://u:p@10.0.8.2:8000"])
+        os_h.assign_wallet_proxies([w1])
+        os_h.reset_mint_state(max_hedges=4)
+
+        async def hang_forever_ish(url, json=None, headers=None):
+            await asyncio.sleep(2.5)
+            return MagicMock()
+
+        async def hedge_500ms_ok(url, json=None, headers=None):
+            await asyncio.sleep(0.50)
+            r = MagicMock()
+            r.status_code = 200
+            r.headers = {}
+            r.json = lambda: {"data": {"swap": {"actions": [{"transactionSubmissionData": {"to": "0x" + "8" * 40, "data": "0xabcd", "value": "0"}}], "errors": []}}}
+            return r
+
+        wcl_hung = AsyncMock()
+        wcl_hung.is_closed = False
+        wcl_hung.post = hang_forever_ish
+        os_h._wallet_clients[w1.address.lower()] = wcl_hung
+        for slot in os_h._active_ip_slots():
+            hc = AsyncMock()
+            hc.is_closed = False
+            hc.post = hedge_500ms_ok
+            os_h._hedge_clients[slot] = hc
+
+        t_h0 = time.time()
+        act_h = await os_h.get_mint_action_hot(
+            coll, w1, 1, t0_stage, max_attempts=6, max_budget_seconds=15.0, allow_hedging=True, hedge_after_ms=350, skip_rest=True
+        )
+        assert act_h.calldata == b"\xab\xcd"
+        assert (time.time() - t_h0) < 1.15  # ~0.35s wait + ~0.50s hedge
+
+        # 3) Per-wallet MintQuantityMoreThanAllocatedForMinterError kills ONLY W1; W2 & W3 keep minting and SUCCEED!
+        NonceTracker.reset()
+        cfg = AppConfig()
+        os_alloc = OpenSeaClient(api_key="k")
+        os_alloc.assign_wallet_proxies([w1, w2, w3])
+        os_alloc.reset_mint_state()
+
+        async def w1_alloc_err(url, json=None, headers=None):
+            op = (json or {}).get("operationName", "")
+            r = MagicMock()
+            r.status_code = 200
+            r.headers = {}
+            if op == "MintActionTimelineQuery":
+                r.json = lambda: {"data": {"swap": {"actions": [], "errors": [{"__typename": "MintQuantityMoreThanAllocatedForMinterError"}]}}}
+            else:
+                r.json = lambda: {"data": {"__typename": "Query"}}
+            return r
+
+        async def ok_calldata(url, json=None, headers=None):
+            await asyncio.sleep(0.08)  # Ensure W1 hits error BEFORE W2/W3 finish!
+            r = MagicMock()
+            r.status_code = 200
+            r.headers = {}
+            r.json = lambda: {"data": {"swap": {"actions": [{"transactionSubmissionData": {"to": "0x" + "8" * 40, "data": "0x1234", "value": "0"}}], "errors": []}}}
+            return r
+
+        for w, fn in [(w1, w1_alloc_err), (w2, ok_calldata), (w3, ok_calldata)]:
+            wc = AsyncMock()
+            wc.is_closed = False
+            wc.post = fn
+            os_alloc._wallet_clients[w.address.lower()] = wc
+
+        mock_ch = MagicMock()
+        mock_ch.get_chain_id = AsyncMock(return_value=4663)
+        mock_ch.get_nonces_batch = AsyncMock(side_effect=lambda addrs: {a: 0 for a in addrs})
+        mock_ch.get_balances_batch = AsyncMock(side_effect=lambda addrs: {a: 10**17 for a in addrs})
+        mock_ch.get_gas_fees = AsyncMock(return_value=GasFees(20_000_000, 50_000_000, 100_000_000))
+        mock_ch.broadcast_raw_transaction = AsyncMock(side_effect=lambda raw, **kw: "0x" + keccak(raw).hex())
+        mock_ch.wait_for_receipt = AsyncMock(side_effect=lambda th, **kw: TransactionReceipt(th, 1, 1, 80_000, 70_000_000, []))
+
+        eng = MintEngine(cfg, mock_ch, os_alloc)
+        res = await eng.execute_mint(coll, t0_stage, [w1, w2, w3], quantity_per_wallet=1)
+        by_lbl = {r.wallet.label: r for r in res}
+        assert by_lbl["W1"].status == "FAILED"
+        assert "wallet allocation limit" in by_lbl["W1"].error_message.lower()
+        assert by_lbl["W2"].status == "SUCCESS"
+        assert by_lbl["W3"].status == "SUCCESS"
+        assert os_alloc._mint_exhausted_err is None
+
+    asyncio.run(run_test())
+
+
 if __name__ == "__main__":
+    test_hyped_os_950ms_no_false_timeout_and_alloc_isolation()
     test_seaport_abi_encoding_and_offer_waterfall()
     test_post_mint_autosell_consolidated_and_multiwallet()
     test_telegram_sell_commands_card_and_report()
